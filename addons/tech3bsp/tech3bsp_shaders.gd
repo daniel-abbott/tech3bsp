@@ -2316,6 +2316,37 @@ func _gen_is_noise(gen: PackedStringArray) -> bool:
 	return gen.size() > 1 and _wave_func(gen[1]) == WAVE_NOISE
 
 
+func _pass_borrows_cutout(def: ShaderDef, stage_indices: Array, additive: bool) -> bool:
+	# Same gate as uniform_indices: additive hole punch, or a style
+	# lightmap that masks by a cutout that is not in this pass.
+	if additive and _def_has_any_cutout(def):
+		return true
+	for idx in stage_indices:
+		var st_lm: StageDef = def.stages[idx]
+		if _stage_is_style_lightmap(st_lm):
+			return true
+		if st_lm.is_lightmap and st_lm.tc_gen not in ["base", "lightmap"]:
+			return false
+	return false
+
+
+func _pass_uniform_indices(def: ShaderDef, stage_indices: Array, additive: bool) -> Array:
+	var indices: Array = stage_indices.duplicate()
+	if _pass_borrows_cutout(def, stage_indices, additive):
+		var cuni := _def_any_cutout_index(def)
+		if cuni >= 0 and not indices.has(cuni):
+			indices.append(cuni)
+	return indices
+
+
+func _pass_needs_rotate(def: ShaderDef, stage_indices: Array) -> bool:
+	for idx in stage_indices:
+		for m in def.stages[idx].tc_mods:
+			if int(m["type"]) == TCMOD_ROTATE:
+				return true
+	return false
+
+
 func _pass_needs_wave(def: ShaderDef, stage_indices: Array) -> bool:
 	for d0 in def.deform_vertexes:
 		if String(d0.get("kind", "")) in ["wave", "move"]:
@@ -2636,7 +2667,6 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 	var want_deluxe_samplers: bool = _emit_deluxe and not p.unshaded
 	var want_comp_uv := want_normal or want_height or want_gloss or want_glow or want_reflect
 	var want_eye := def.offset_mode > 0 or want_height
-	var needs_rotate: bool = p.needs_rotate or (want_comp_uv and _companion_needs_rotate(def))
 	var additive: bool = p.additive
 	var multiplicative: bool = p.multiplicative
 	var modulate_invert: bool = p.modulate_invert
@@ -2654,9 +2684,13 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 	var entity_diffuse: bool = p.entity_diffuse
 	var fog_on := _pass_wants_fog_adjust(def, stage_indices)
 	var modes := _emit_pass_render_modes(def, stage_indices, p)
-	var need_time := _pass_needs_tech3_time(def, stage_indices)
-	var need_wave := _pass_needs_wave(def, stage_indices)
-	var need_noise := _pass_needs_noise_lookup(def, stage_indices)
+	# Helper flags follow every stage this pass samples, including a
+	# borrowed cutout used only to punch holes or mask a style lightmap.
+	var uniform_indices: Array = _pass_uniform_indices(def, stage_indices, additive)
+	var needs_rotate: bool = _pass_needs_rotate(def, uniform_indices) or (want_comp_uv and _companion_needs_rotate(def))
+	var need_time := _pass_needs_tech3_time(def, uniform_indices)
+	var need_wave := _pass_needs_wave(def, uniform_indices)
+	var need_noise := _pass_needs_noise_lookup(def, uniform_indices)
 	if want_comp_uv and _companion_needs_time(def):
 		need_time = true
 	if need_wave or need_noise:
@@ -2789,11 +2823,6 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 		code += "varying vec4 lm_cell;\n"
 	elif samples_lm_atlas:
 		code += "varying vec4 lm_cell;\n"
-	var uniform_indices: Array = stage_indices.duplicate()
-	if has_style_stage or (additive and _def_has_any_cutout(def)):
-		var cuni := _def_any_cutout_index(def)
-		if cuni >= 0 and not uniform_indices.has(cuni):
-			uniform_indices.append(cuni)
 	for idx in uniform_indices:
 		var st: StageDef = def.stages[idx]
 		if st.is_lightmap or st.is_whiteimage or st.is_blackimage or st.is_farbox:
@@ -2869,7 +2898,7 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 		code += "varying vec3 t3_ent_diff;\n"
 	code += "\nvoid vertex() {\n"
 	code += "v_geom_n = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);\n"
-	if need_time and def.clamp_time > 0.0 and (_pass_vertex_uses_time(def, stage_indices) or (want_comp_uv and _companion_needs_time(def))):
+	if need_time and def.clamp_time > 0.0 and (_pass_vertex_uses_time(def, uniform_indices) or (want_comp_uv and _companion_needs_time(def))):
 		code += "float t3t = min(tech3_time, %s);\n" % _ff(def.clamp_time)
 	if need_lm_varyings:
 		code += "lm_uv_a = CUSTOM1;\n"
