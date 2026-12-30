@@ -9,7 +9,7 @@ uniform vec4 albedo_color : source_color = vec4(1.0);
 varying vec4 vert_color;
 
 void vertex() {
-	vert_color = COLOR; // can't access COLOR from light()
+	vert_color = COLOR;
 }
 
 void fragment() {

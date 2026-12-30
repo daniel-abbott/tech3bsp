@@ -1,5 +1,5 @@
 # tech3bsp
-An importer addon for Godot 4.7+ to import an idTech3 BSP file as a Godot scene. Tested on official builds `>= 4.7.2-stable` as well as current dev build `4.8.dev`.
+An importer addon for Godot 4.7+ to import an idTech3 BSP file as a Godot scene.
 
 Currently supports the IBSP 46 format (Q3A/TA. STV:EF, W:AoR, various idTech3 source port projects like Nexuiz/Xonotic), IBSP 47 (RtCW though this is less tested) and the Raven RBSP format (SoF2, JK2, JA).
 
@@ -18,9 +18,9 @@ If you want to work with Quake 1, Quake 2, Half-Life, or an alternate implementa
 - Full shader converter from Q3/Raven shader scripts to GDShaders with optional save-to-disk (some DP shader extension support as well).
 - Imports billboard meshes (typically light flares) - functional but could still use a better flare texture.
 - Material remapping, and fallback automatic materials from albedo texture + lightmap texture.
-- Entity remapping via a ConfigFile, automatically adds your own configured scenes into the imported map.
+- Entity remapping resource (Tech3Entities), automatically adds your own scenes into the imported map.
 - Includes simple example entity remap file plus some lightweight entity scenes to demo remaps.
-- Runtime BSP loading from PK3 files stored in your projects "user://" directory via a virtual file system.
+- Runtime BSP and other resource loading from PK3 files stored in your projects "user://" directory via a virtual file system.
 
 
 ### Installation and Usage
@@ -28,9 +28,8 @@ Place "addons/tech3bsp" into your Godot project (remember to include the "addons
 - Remember to run the included "setup.gd" script to set the necessary shader globals!
     - Make sure you have these globals available BEFORE doing imports: https://github.com/godotengine/godot/issues/77988
 
-- Entity remap to scene import is done via a ConfigFile for simple reusability. It requires an `[entities]` section, and then the specific remapping is formatted as `classname="res://<path to a scene>"`
-
-With regards to entity imports, the addon will try and push entity keys (e.g. `angles`, `wait`, etc.) to your scenes, so if you want to actually use those values remember to have an `@export var` with the same name as the entity key (i.e `@export var angles`, `@export var wait`), otherwise the value will just be ignored (the entity remap will still occur, it just won't have that property).
+- Entity remap to scene import is done via the Tech3Entities resource for simple reusability. It provides a simple `Dictionary[String, PackedScene]` format which can be reused across BSP imports.
+    - With regards to entity imports, the addon will try and push entity keys (e.g. `angles`, `wait`, etc.) to your scenes, so if you want to actually use those values remember to have an `@export var` with the same name as the entity key (i.e `@export var angles`, `@export var wait`), otherwise the value will just be ignored (the entity remap will still occur, it just won't have that property).
 
 
 ### Special Notes, Hacks, and Limitations

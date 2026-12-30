@@ -2,7 +2,8 @@ extends RefCounted
 class_name Tech3BSPReader
 # IBSP 46 / RBSP converter.
 # Handles Q3A/TA, STVEF, OA, Nexuiz/Xonotic, SoF2, JK2, JA
-# RtCW should work as well but is not well tested.
+# RtCW (IBSP 47) should work as well but is not extensively tested.
+# Q3Live has *NOT* been tested! RBSP support had higher priority.
 
 const IBSP_LUMP_COUNT := 17
 const RBSP_LUMP_COUNT := 18
@@ -19,7 +20,6 @@ const MAX_MESH_SURFACES = RenderingServer.MAX_MESH_SURFACES
 const DEFAULT_LIGHTMAP_SIZE = 128
 const DEFAULT_LIGHTMAP_LENGTH = 49152
 const LIGHTMAP_PAD = 0 # optional padding for lm atlas generation
-const LIGHTGRID_PAD = 0 # optional padding for lightgrids (can be useful when styles are enabled and simple entity shader used)
 const POSSIBLE_IMAGE_EXTENSIONS = ["tga", "png", "webp", "bmp", "jpg", "jpeg", "dds", "ktx", "exr", "hdr", "svg"]
 
 const LIGHT_IMPORT_NONE := 0
@@ -50,7 +50,7 @@ static func default_options() -> Dictionary:
 		"unit_scale": 32.0,
 		"light_brightness_multiplier": 1.0,
 		"light_attenuation": 2.0,
-		"entity_map": "res://addons/tech3bsp/examples/entities.cfg",
+		"entity_map": null,
 		"print_missing_entities": false,
 		"materials_path": "res://materials/{texture_name}.material",
 		"assets_path_override": "res://",
@@ -67,6 +67,8 @@ static func default_options() -> Dictionary:
 		"entity_shadow_light": false,
 		"shadow_opacity": 1.0,
 		"import_billboards": false,
+		"flare_size": 40.0,
+		"flare_coeff": 150.0,
 		"import_surface_sprites": true,
 		"split_mesh": false,
 		"occlusion_culling": false,
@@ -75,11 +77,12 @@ static func default_options() -> Dictionary:
 		"patch_detail": 4, # r_subdivisions (world units). Lower = denser.
 		"clip_backface_collision": false,
 		"import_entities": true,
-		"import_models": true,
 		"water_scene": null,
 		"slime_scene": null,
 		"lava_scene": null,
 	}
+	if ResourceLoader.exists("res://addons/tech3bsp/examples/tech3_entities.tres"):
+		o["entity_map"] = load("res://addons/tech3bsp/examples/tech3_entities.tres")
 	if ResourceLoader.exists("res://addons/tech3bsp/examples/water_example_template.tscn"):
 		o["water_scene"] = load("res://addons/tech3bsp/examples/water_example_template.tscn")
 	if ResourceLoader.exists("res://addons/tech3bsp/examples/slime_example_template.tscn"):
@@ -101,14 +104,6 @@ func _lightgrid_mode() -> int:
 	if v is bool:
 		return LIGHTGRID_FULL if v else LIGHTGRID_NONE
 	return clampi(int(v), LIGHTGRID_FULL, LIGHTGRID_NONE)
-
-
-func _black_grid_tex() -> ImageTexture3D:
-	var img := Image.create(1, 1, false, Image.FORMAT_RGB8)
-	img.fill(Color.BLACK)
-	var tex := ImageTexture3D.new()
-	tex.create(Image.FORMAT_RGB8, 1, 1, 1, false, [img])
-	return tex
 
 
 func _wave_func_id(name: String) -> int:
@@ -463,16 +458,10 @@ var _want_tangents := false
 
 var _light_grid_normalize := Vector3.ZERO
 var _light_grid_offset := Vector3.ZERO
-var _light_grid_ambient: ImageTexture3D
-var _light_grid_direct: ImageTexture3D
-var _light_grid_cartesian: ImageTexture3D
-var _light_grid_ambient_1: ImageTexture3D
-var _light_grid_ambient_2: ImageTexture3D
-var _light_grid_ambient_3: ImageTexture3D
-var _light_grid_direct_1: ImageTexture3D
-var _light_grid_direct_2: ImageTexture3D
-var _light_grid_direct_3: ImageTexture3D
-var _light_grid_styles: ImageTexture3D
+# Raw CPU-side copies (original BSP cell order). Texture3Ds are built on BSPScene.
+var _light_grid_raw_slots: Array[PackedByteArray] = []
+var _light_grid_styles_raw: PackedByteArray = PackedByteArray()
+var _light_grid_dims: Vector3i = Vector3i.ZERO
 
 var _worldspawn: Dictionary
 var _tech3_srgb := false
@@ -487,6 +476,7 @@ var _shader_library: Tech3ShaderLibrary
 var _directory_map: Dictionary = {} # lowercase stem - actual res:// path
 var _drop_portal_skies := false
 var _is_rbsp := false
+var _bsp_version := 0
 
 # using the BSP lump names here
 # note that the final lump entry is not the Q3Live ads.
@@ -733,6 +723,184 @@ func _as_project_path(path: String) -> String:
 	return "res://" + p
 
 
+## Worldspawn value for a Q2/FTE sky key. A leading underscore is ignored,
+## so skyrotate and _skyrotate both match. Empty if the key is absent.
+## Usage: var raw := Tech3BSPReader.worldspawn_sky_value(worldspawn, "skyrotate")
+static func worldspawn_sky_value(worldspawn: Dictionary, key: String) -> String:
+	if worldspawn.is_empty():
+		return ""
+	var want := key.strip_edges().to_lower()
+	if want.begins_with("_"):
+		want = want.substr(1)
+	if want == "":
+		return ""
+	for raw_key in worldspawn.keys():
+		var k := str(raw_key).strip_edges().to_lower()
+		if k.begins_with("_"):
+			k = k.substr(1)
+		if k == want:
+			return str(worldspawn[raw_key]).strip_edges()
+	return ""
+
+
+## Parse sky rotation options (FTE / Q2 style).
+## skyrotate is degrees per second.
+## If unset or zero it becomes 0 0 1 in Quake directions before tech3_to_gd.
+## skyautorotate defaults to 1 - set to 0 for a static skyrotate degrees angle.
+## Usage: var sky := Tech3BSPReader.parse_worldspawn_sky(worldspawn)
+static func parse_worldspawn_sky(worldspawn: Dictionary) -> Dictionary:
+	var sky_name := worldspawn_sky_value(worldspawn, "sky")
+	var rotate_raw := worldspawn_sky_value(worldspawn, "skyrotate")
+	var axis_raw := worldspawn_sky_value(worldspawn, "skyaxis")
+	var auto_raw := worldspawn_sky_value(worldspawn, "skyautorotate")
+	var rotate := rotate_raw.to_float() if rotate_raw != "" else 0.0
+	# FTE stores skyautorotate as qboolean after atof. Missing key stays 1.
+	var autorotate := true
+	if auto_raw != "":
+		autorotate = auto_raw.to_float() != 0.0
+	var axis_q := Vector3.ZERO
+	if axis_raw != "":
+		var parts := axis_raw.split_floats(" ", false)
+		if parts.size() > 0:
+			axis_q.x = parts[0]
+		if parts.size() > 1:
+			axis_q.y = parts[1]
+		if parts.size() > 2:
+			axis_q.z = parts[2]
+	# FTE uses 0 0 1 when every axis component is zero.
+	if axis_q.x == 0.0 and axis_q.y == 0.0 and axis_q.z == 0.0:
+		axis_q = Vector3(0.0, 0.0, 1.0)
+	var axis_gd: Vector3 = tech3_to_gd(axis_q, false)
+	if axis_gd.length_squared() > 0.000001:
+		axis_gd = axis_gd.normalized()
+	else:
+		axis_gd = Vector3.UP
+	return {
+		"sky": sky_name,
+		"skyrotate": rotate,
+		"skyaxis": axis_gd,
+		"skyaxis_quake": axis_q,
+		"skyautorotate": autorotate,
+	}
+
+
+## Degrees of sky rotation at time t. Matches FTE defaultskybox:
+## autorotate multiplies skyrotate by time; 0 keeps a static skyrotate angle.
+## Usage: var deg := Tech3BSPReader.sky_rotation_degrees(2.0, true, 3.0)
+static func sky_rotation_degrees(rotate: float, autorotate: bool, time: float) -> float:
+	if rotate == 0.0:
+		return 0.0
+	if autorotate:
+		return rotate * time
+	return rotate
+
+
+## Rodrigues rotation of dir around axis by angle_deg. Same sense as FTE
+## defaultskybox (positive angle around the converted axis).
+## Usage: var spun := Tech3BSPReader.rotate_sky_dir(dir, axis, 90.0)
+static func rotate_sky_dir(dir: Vector3, axis: Vector3, angle_deg: float) -> Vector3:
+	if axis.length_squared() < 0.000001 or is_zero_approx(angle_deg):
+		return dir
+	var k := axis.normalized()
+	var ang := deg_to_rad(angle_deg)
+	var s := sin(ang)
+	var c := cos(ang)
+	return dir * c + k.cross(dir) * s + k * k.dot(dir) * (1.0 - c)
+
+
+## q3map2 ParseShader: degrees 0 is east (+X), 90 is north (+Y). Elevation 0
+## is the horizon, 90 is overhead (+Z). The vector points toward the sun.
+## Usage: var toward := Tech3BSPReader.q3_sun_toward_quake(220.0, 70.0)
+static func q3_sun_toward_quake(degrees: float, elevation: float) -> Vector3:
+	var angle := deg_to_rad(degrees)
+	var elev := deg_to_rad(elevation)
+	return Vector3(cos(angle) * cos(elev), sin(angle) * cos(elev), sin(elev))
+
+
+## Sun position in Godot space, using the importer basis with no unit scale.
+## Usage: var toward := Tech3BSPReader.q3_sun_toward_godot(0.0, 90.0)
+static func q3_sun_toward_godot(degrees: float, elevation: float) -> Vector3:
+	var toward: Vector3 = tech3_to_gd(q3_sun_toward_quake(degrees, elevation), false)
+	if toward.length_squared() < 0.000001:
+		return Vector3.UP
+	return toward.normalized()
+
+
+## DirectionalLight3D basis whose -Z shines away from the sun, same as a
+## _sun light looking from its origin toward a target.
+## Usage: light.basis = Tech3BSPReader.q3_sun_light_basis(0.0, 90.0)
+static func q3_sun_light_basis(degrees: float, elevation: float) -> Basis:
+	var travel := -q3_sun_toward_godot(degrees, elevation)
+	if travel.length_squared() < 0.000001:
+		travel = Vector3.DOWN
+	else:
+		travel = travel.normalized()
+	var up := Vector3.UP
+	if absf(travel.dot(up)) > 0.999:
+		up = Vector3.FORWARD
+	return Basis.looking_at(travel, up)
+
+
+## Sky sun RGB, max-normalized the same way entity _color is.
+## Usage: var color := Tech3BSPReader.q3_sun_color(def.sun_params)
+static func q3_sun_color(params: PackedFloat32Array) -> Color:
+	if params.size() < 3:
+		return Color.WHITE
+	var c := Color(params[0], params[1], params[2])
+	var m := maxf(maxf(c.r, c.g), c.b)
+	if m <= 0.0:
+		return Color.WHITE
+	return Color(c.r / m, c.g / m, c.b / m)
+
+
+## Same energy mapping as imported _sun / entity lights:
+## intensity * (light_brightness_multiplier / 300).
+## Usage: var energy := Tech3BSPReader.q3_sun_energy(100.0, 1.0)
+static func q3_sun_energy(intensity: float, brightness_multiplier: float = 1.0) -> float:
+	return intensity * (brightness_multiplier / 300.0)
+
+
+## True when a no-lightmap import should spawn a sky DirectionalLight3D.
+## A _sun light entity, lightmaps, or the entity shadow light keep this off.
+## Usage: if Tech3BSPReader.should_create_sky_sun(false, false, false, params)
+static func should_create_sky_sun(import_lightmaps: bool, entity_shadow_light: bool, has_sun_light: bool, sun_params: PackedFloat32Array) -> bool:
+	if import_lightmaps or entity_shadow_light or has_sun_light:
+		return false
+	return sun_params.size() >= 6
+
+
+## BSP draw meshes use cull_back, so outer faces are often backside-culled
+## and skip the default shadow pass. No-lightmap sun lights need both sides.
+## Lightmapped imports keep the default ON setting for the entity shadow light.
+## Sky surfaces and the imported sky box cast no shadows.
+## Usage: mi.cast_shadow = Tech3BSPReader.bsp_shadow_casting(false)
+static func bsp_shadow_casting(import_lightmaps: bool, is_sky: bool = false) -> GeometryInstance3D.ShadowCastingSetting:
+	if is_sky:
+		return GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if import_lightmaps:
+		return GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	return GeometryInstance3D.SHADOW_CASTING_SETTING_DOUBLE_SIDED
+
+
+## True if any light entity has a non-zero _sun key.
+## Usage: if Tech3BSPReader.entities_have_sun_light(entities)
+static func entities_have_sun_light(entities: Array) -> bool:
+	for entity in entities:
+		if not (entity is Dictionary):
+			continue
+		if String(entity.get("classname", "")) != "light":
+			continue
+		var raw = entity.get("_sun", 0.0)
+		var sun := 0.0
+		if raw is float or raw is int:
+			sun = float(raw)
+		else:
+			sun = str(raw).to_float()
+		if sun != 0.0:
+			return true
+	return false
+
+
 ## Parse a space-separated Q3 entity vector string into Vector3.
 ## Usage: string_to_vector3("128 64 0")
 func string_to_vector3(vec3: String) -> Vector3:
@@ -952,6 +1120,7 @@ static func to_signed32(value: int) -> int:
 ## Usage: reader.clear_data() - read_bsp() already calls this.
 func clear_data() -> void:
 	_is_rbsp = false
+	_bsp_version = 0
 	if _bsp_scene:
 		_bsp_scene.free()
 	if _bsp_file:
@@ -1013,26 +1182,9 @@ func clear_data() -> void:
 	_drop_portal_skies = false
 	_light_grid_normalize = Vector3.ZERO
 	_light_grid_offset = Vector3.ZERO
-	if _light_grid_ambient:
-		_light_grid_ambient.free()
-	if _light_grid_direct:
-		_light_grid_direct.free()
-	if _light_grid_cartesian:
-		_light_grid_cartesian.free()
-	if _light_grid_ambient_1:
-		_light_grid_ambient_1.free()
-	if _light_grid_ambient_2:
-		_light_grid_ambient_2.free()
-	if _light_grid_ambient_3:
-		_light_grid_ambient_3.free()
-	if _light_grid_direct_1:
-		_light_grid_direct_1.free()
-	if _light_grid_direct_2:
-		_light_grid_direct_2.free()
-	if _light_grid_direct_3:
-		_light_grid_direct_3.free()
-	if _light_grid_styles:
-		_light_grid_styles.free()
+	_light_grid_raw_slots.clear()
+	_light_grid_styles_raw = PackedByteArray()
+	_light_grid_dims = Vector3i.ZERO
 
 
 func _release_parse_arrays() -> void:
@@ -1217,6 +1369,9 @@ func _material_from_path(texture_id: int, lightmap_id: int, use_lm: bool = true)
 		elif lightmap_id >= 0 and lightmap_id < _external_lightmaps.size():
 			material.set_shader_parameter("lightmap_texture", _external_lightmaps[lightmap_id])
 	_bind_deluxe(material, lightmap_id)
+	# BSP FOG hulls with cloud stages must draw after FogPass (120).
+	if material != null and _is_textured_fog_hull(texture_id):
+		_raise_fog_hull_priority(material)
 	return material
 
 
@@ -1359,6 +1514,9 @@ func _bind_deluxe_maps(mat: ShaderMaterial, stem: String) -> void:
 			bump = _companion_texture(map_stem + "_bump")
 			if norm or bump:
 				stem = map_stem
+	var water := _shader_has_uniform(mat, "water_refract_distort")
+	if water:
+		_want_tangents = true
 	if norm:
 		_set_uniform(mat, "normal_texture", norm)
 		_set_uniform(mat, "tech3_has_normal", 1.0)
@@ -1370,7 +1528,7 @@ func _bind_deluxe_maps(mat: ShaderMaterial, stem: String) -> void:
 		if height:
 			_set_uniform(mat, "offset_texture", height)
 			_set_uniform(mat, "tech3_has_offset", 1.0)
-	elif bump:
+	elif bump and not water:
 		_set_uniform(mat, "normal_texture", bump)
 		_set_uniform(mat, "tech3_has_height", 1.0)
 		_want_tangents = true
@@ -1379,12 +1537,13 @@ func _bind_deluxe_maps(mat: ShaderMaterial, stem: String) -> void:
 		_set_uniform(mat, "gloss_texture", gloss)
 		_set_uniform(mat, "tech3_has_gloss", 1.0)
 		_gloss_binds += 1
-	var glow := _companion_texture(stem + "_glow")
-	if !glow:
-		glow = _companion_texture(stem + "_luma")
-	if glow:
-		_set_uniform(mat, "glow_texture", glow)
-		_set_uniform(mat, "tech3_has_glow", 1.0)
+	if not _bind_animmap_glow_frames(mat, stem):
+		var glow := _companion_texture(stem + "_glow")
+		if !glow:
+			glow = _companion_texture(stem + "_luma")
+		if glow:
+			_set_uniform(mat, "glow_texture", glow)
+			_set_uniform(mat, "tech3_has_glow", 1.0)
 	if _shader_library:
 		var def = _shader_library.get_shader(stem)
 		if def:
@@ -1455,9 +1614,68 @@ func _material_from_tech3_shader(texture_id: int, lightmap_id: int) -> Material:
 	if material is FogMaterial:
 		return material
 	if material is ShaderMaterial and lm_tex:
-		material.set_shader_parameter("lightmap_texture", lm_tex)
+		_set_uniform(material, "lightmap_texture", lm_tex)
 	_bind_deluxe(material, lightmap_id)
+	if material is ShaderMaterial and _shader_has_uniform(material, "water_refract_distort"):
+		_want_tangents = true
 	return material
+
+
+func _frame_glow_texture(frame_map: String) -> Texture2D:
+	var glow := _companion_texture(frame_map + "_glow")
+	if glow:
+		return glow
+	return _companion_texture(frame_map + "_luma")
+
+
+func _animmap_frame_glow_present(stem: String) -> bool:
+	if not _shader_library:
+		return false
+	var def = _shader_library.get_shader(stem)
+	if not def:
+		return false
+	for st in def.stages:
+		if st.source != Tech3ShaderLibrary.SRC_ANIMMAP or st.maps.size() < 2:
+			continue
+		for f in range(1, st.maps.size()):
+			if _frame_glow_texture(str(st.maps[f])):
+				return true
+	return false
+
+
+func _bind_animmap_glow_frames(mat: ShaderMaterial, stem: String) -> bool:
+	if not _shader_library:
+		return false
+	var def = _shader_library.get_shader(stem)
+	if not def:
+		return false
+	var anim_st = null
+	for st in def.stages:
+		if st.is_lightmap or st.maps.is_empty():
+			continue
+		var map := str(st.maps[0])
+		if map != "" and not map.begins_with("$"):
+			if st.source == Tech3ShaderLibrary.SRC_ANIMMAP and st.maps.size() >= 2:
+				anim_st = st
+			break
+	if anim_st == null:
+		return false
+	var later := false
+	for f in range(1, anim_st.maps.size()):
+		if _frame_glow_texture(str(anim_st.maps[f])):
+			later = true
+			break
+	if not later:
+		return false
+	var bound := false
+	for f in anim_st.maps.size():
+		var glow := _frame_glow_texture(str(anim_st.maps[f]))
+		if glow:
+			_set_uniform(mat, "glow_texture_frame_%d" % f, glow)
+			bound = true
+	if bound:
+		_set_uniform(mat, "tech3_has_glow", 1.0)
+	return true
 
 
 func _companion_flags(stem: String) -> int:
@@ -1477,6 +1695,8 @@ func _companion_flags(stem: String) -> int:
 		if _companion_texture(s + "_gloss"):
 			flags |= 2
 		if _companion_texture(s + "_glow") or _companion_texture(s + "_luma"):
+			flags |= 4
+		elif _animmap_frame_glow_present(s):
 			flags |= 4
 		if _companion_texture(s + "_reflect"):
 			flags |= 16
@@ -1576,7 +1796,6 @@ func _material_from_texture(texture_id: int, lightmap_id: int) -> Material:
 		material = ShaderMaterial.new()
 		material.shader = _default_shader(lightmap_id, shader_name)
 	
-	# this check is probably unnecessary at this point, but just in case
 	if material is ShaderMaterial:
 		if options.import_lightmaps and lightmap_id >= 0:
 			if _external_lightmaps.is_empty():
@@ -1971,13 +2190,11 @@ func _load_external_lightmaps() -> void:
 	if color.is_empty() or max_i < 0:
 		return
 	var mode := _worldspawn_deluxe_mode()
-	# Suffix files win. Interleaved odd lm_NNNN is the DarkPlaces fallback
+	# Suffix files win. Interleaved odd lm_NNNN is the DP fallback
 	# and only when worldspawn / -deluxe said this compile has deluxe.
 	# A face or Raven style slot that points at the odd page owns it as
 	# color. Styled external pages are real lightmaps, not direction maps.
 	if deluxe.is_empty() and mode != 0:
-		# netradiant-custom writes deluxe only for style 0, as the next page.
-		# lm_0000 color, lm_0001 deluxe. A styled page stays color and has no deluxe.
 		var primaries: Array[int] = []
 		for i in _face_lm.size():
 			var page := int(_face_lm[i])
@@ -2419,15 +2636,6 @@ func _atlas_uv2(local_uv: Vector2, lightmap_id: int) -> Vector2:
 	)
 
 
-func _spherical_to_cartesian(latitude: float, longitude: float) -> Vector3:
-	var theta := deg_to_rad(longitude * 360.0 / 255.0)
-	var phi := deg_to_rad(latitude * 360.0 / 255.0)
-	var dir := Vector3(-cos(theta) * sin(phi), cos(phi), sin(theta) * sin(phi))
-	if dir.length_squared() < 0.0001:
-		return Vector3.UP
-	return dir.normalized()
-
-
 func _expand_rbsp_lightgrid(grid_lump: Dictionary, array_lump: Dictionary, cell_count: int) -> Dictionary:
 	var unique_len: int = int(grid_lump.get("length", 0))
 	var array_len: int = int(array_lump.get("length", 0))
@@ -2475,131 +2683,6 @@ func _expand_rbsp_lightgrid(grid_lump: Dictionary, array_lump: Dictionary, cell_
 			d[o + 6] = lat
 			d[o + 7] = lng
 	return { "slots": slots, "styles": styles }
-
-
-func _grid_rgb_volumes(light_grid: PackedByteArray, size: Vector3i, tex_w: int, tex_h: int, tex_d: int) -> Array:
-	var amb_imgs: Array[Image] = []
-	var dir_imgs: Array[Image] = []
-	var slice_len := tex_w * tex_h * 3
-	for tw in range(tex_d):
-		var iy := tw
-		var data_ambient := PackedByteArray()
-		var data_direct := PackedByteArray()
-		data_ambient.resize(slice_len)
-		data_direct.resize(slice_len)
-		var pi := 0
-		for ty in range(tex_h):
-			var iz := ty
-			for tx in range(tex_w):
-				var ix: int = tex_w - 1 - tx
-				var cell: int = ((iz * size.y + iy) * size.x + ix) * 8
-				if cell + 5 >= light_grid.size():
-					pi += 3
-					continue
-				var ambient_color := _to_linear(scale_color(Color(
-					light_grid[cell], light_grid[cell + 1], light_grid[cell + 2])))
-				var direct_color := _to_linear(scale_color(Color(
-					light_grid[cell + 3], light_grid[cell + 4], light_grid[cell + 5])))
-				data_ambient[pi] = ambient_color.r8
-				data_direct[pi] = direct_color.r8
-				data_ambient[pi + 1] = ambient_color.g8
-				data_direct[pi + 1] = direct_color.g8
-				data_ambient[pi + 2] = ambient_color.b8
-				data_direct[pi + 2] = direct_color.b8
-				pi += 3
-		var amb := Image.new()
-		var dir := Image.new()
-		amb.set_data(tex_w, tex_h, false, Image.FORMAT_RGB8, data_ambient)
-		dir.set_data(tex_w, tex_h, false, Image.FORMAT_RGB8, data_direct)
-		amb_imgs.append(amb)
-		dir_imgs.append(dir)
-	return [amb_imgs, dir_imgs]
-
-
-func _grid_style_volume(style_bytes: PackedByteArray, size: Vector3i, tex_w: int, tex_h: int, tex_d: int) -> Array[Image]:
-	var imgs: Array[Image] = []
-	var slice_len := tex_w * tex_h * 4
-	for tw in range(tex_d):
-		var iy := tw
-		var data := PackedByteArray()
-		data.resize(slice_len)
-		data.fill(RBSP_LS_NONE)
-		var pi := 0
-		for ty in range(tex_h):
-			var iz := ty
-			for tx in range(tex_w):
-				var ix: int = tex_w - 1 - tx
-				var cell: int = ((iz * size.y + iy) * size.x + ix) * 4
-				if cell + 3 < style_bytes.size():
-					data[pi] = style_bytes[cell]
-					data[pi + 1] = style_bytes[cell + 1]
-					data[pi + 2] = style_bytes[cell + 2]
-					data[pi + 3] = style_bytes[cell + 3]
-				pi += 4
-		var img := Image.new()
-		img.set_data(tex_w, tex_h, false, Image.FORMAT_RGBA8, data)
-		imgs.append(img)
-	return imgs
-
-
-func _grid_slice_empty(amb: Array[Image], x: int, y: int, z: int) -> bool:
-	var c: Color = amb[z].get_pixel(x, y)
-	return (c.r + c.g + c.b) < 0.004
-
-
-func _grid_copy_rgb(src: Array[Image], dst: Array[Image], x: int, y: int, z: int, sx: int, sy: int, sz: int) -> void:
-	dst[z].set_pixel(x, y, src[sz].get_pixel(sx, sy))
-
-
-func _dilate_lightgrid(amb: Array[Image], dirn: Array[Image], cart: Array[Image], extra_amb: Array, extra_dir: Array, styles: Array[Image], tex_w: int, tex_h: int, tex_d: int) -> void:
-	if LIGHTGRID_PAD <= 0 or amb.is_empty():
-		return
-	var offs: Array[Vector3i] = [
-		Vector3i(1, 0, 0), Vector3i(-1, 0, 0),
-		Vector3i(0, 1, 0), Vector3i(0, -1, 0),
-		Vector3i(0, 0, 1), Vector3i(0, 0, -1),
-	]
-	for _step in range(LIGHTGRID_PAD):
-		var donors: Array = []
-		donors.resize(tex_w * tex_h * tex_d)
-		for z in tex_d:
-			for y in tex_h:
-				for x in tex_w:
-					if not _grid_slice_empty(amb, x, y, z):
-						continue
-					var found := Vector3i(-1, -1, -1)
-					for o in offs:
-						var nx: int = x + o.x
-						var ny: int = y + o.y
-						var nz: int = z + o.z
-						if nx < 0 or ny < 0 or nz < 0 or nx >= tex_w or ny >= tex_h or nz >= tex_d:
-							continue
-						if not _grid_slice_empty(amb, nx, ny, nz):
-							found = Vector3i(nx, ny, nz)
-							break
-					if found.x >= 0:
-						donors[x + y * tex_w + z * tex_w * tex_h] = found
-		for z in tex_d:
-			for y in tex_h:
-				for x in tex_w:
-					var d = donors[x + y * tex_w + z * tex_w * tex_h]
-					if d == null:
-						continue
-					var sx: int = d.x
-					var sy: int = d.y
-					var sz: int = d.z
-					_grid_copy_rgb(amb, amb, x, y, z, sx, sy, sz)
-					_grid_copy_rgb(dirn, dirn, x, y, z, sx, sy, sz)
-					_grid_copy_rgb(cart, cart, x, y, z, sx, sy, sz)
-					if styles.size() == amb.size():
-						styles[z].set_pixel(x, y, styles[sz].get_pixel(sx, sy))
-					for k in extra_amb.size():
-						var ea: Array = extra_amb[k]
-						var ed: Array = extra_dir[k] if k < extra_dir.size() else []
-						if ea is Array and ea.size() == amb.size():
-							_grid_copy_rgb(ea, ea, x, y, z, sx, sy, sz)
-						if ed is Array and ed.size() == amb.size():
-							_grid_copy_rgb(ed, ed, x, y, z, sx, sy, sz)
 
 
 func _parse_light_grid(light_grid_lump, light_array_lump = {}) -> void:
@@ -2666,108 +2749,12 @@ func _parse_light_grid(light_grid_lump, light_array_lump = {}) -> void:
 		grid_min.z - cell_gd.z * 0.5
 	)
 
-	var tex_w: int = size.x
-	var tex_h: int = size.z
-	var tex_d: int = size.y
-	var ambient_color_images: Array[Image]
-	var direct_color_images: Array[Image]
-	var cartesian_images: Array[Image]
-	var slice_len := tex_w * tex_h * 3
-
-	for tw in range(tex_d):
-		var iy := tw
-		var data_ambient := PackedByteArray()
-		var data_direct := PackedByteArray()
-		var data_cart := PackedByteArray()
-		
-		data_ambient.resize(slice_len)
-		data_direct.resize(slice_len)
-		data_cart.resize(slice_len)
-		
-		var pi := 0
-		
-		for ty in range(tex_h):
-			var iz := ty
-			
-			for tx in range(tex_w):
-				var ix: int = tex_w - 1 - tx
-				var cell: int = ((iz * size.y + iy) * size.x + ix) * 8
-				var ambient_color := _to_linear(scale_color(Color(
-					light_grid[cell], light_grid[cell + 1], light_grid[cell + 2])))
-				var direct_color := _to_linear(scale_color(Color(
-					light_grid[cell + 3], light_grid[cell + 4], light_grid[cell + 5])))
-				
-				data_ambient[pi] = ambient_color.r8
-				data_direct[pi] = direct_color.r8
-				data_ambient[pi + 1] = ambient_color.g8
-				data_direct[pi + 1] = direct_color.g8
-				data_ambient[pi + 2] = ambient_color.b8
-				data_direct[pi + 2] = direct_color.b8
-				
-				var cart: Vector3 = _spherical_to_cartesian(light_grid[cell + 6], light_grid[cell + 7])
-				
-				data_cart[pi] = int((cart.x * 0.5 + 0.5) * 255.0)
-				data_cart[pi + 1] = int((cart.y * 0.5 + 0.5) * 255.0)
-				data_cart[pi + 2] = int((cart.z * 0.5 + 0.5) * 255.0)
-				pi += 3
-		
-		var amb := Image.new()
-		var dir := Image.new()
-		var cart_img := Image.new()
-		
-		amb.set_data(tex_w, tex_h, false, Image.FORMAT_RGB8, data_ambient)
-		dir.set_data(tex_w, tex_h, false, Image.FORMAT_RGB8, data_direct)
-		cart_img.set_data(tex_w, tex_h, false, Image.FORMAT_RGB8, data_cart)
-		ambient_color_images.append(amb)
-		direct_color_images.append(dir)
-		cartesian_images.append(cart_img)
-
-	var extra_amb_imgs: Array = []
-	var extra_dir_imgs: Array = []
-	for k in range(1, 4):
-		var slot_bytes: PackedByteArray = slots[k] if k < slots.size() else PackedByteArray()
-		if slot_bytes.size() != expected_size:
-			slot_bytes = PackedByteArray()
-			slot_bytes.resize(expected_size)
-		var pair: Array = _grid_rgb_volumes(slot_bytes, size, tex_w, tex_h, tex_d)
-		extra_amb_imgs.append(pair[0])
-		extra_dir_imgs.append(pair[1])
-	var style_imgs: Array[Image] = _grid_style_volume(style_bytes, size, tex_w, tex_h, tex_d)
-	_dilate_lightgrid(
-		ambient_color_images, direct_color_images, cartesian_images,
-		extra_amb_imgs, extra_dir_imgs, style_imgs,
-		tex_w, tex_h, tex_d
-	)
-	var ambient_tex := ImageTexture3D.new()
-	var direct_tex := ImageTexture3D.new()
-	var cartesian_tex := ImageTexture3D.new()
-	ambient_tex.create(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, false, ambient_color_images)
-	direct_tex.create(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, false, direct_color_images)
-	cartesian_tex.create(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, false, cartesian_images)
-	_light_grid_ambient = ambient_tex
-	_light_grid_direct = direct_tex
-	_light_grid_cartesian = cartesian_tex
-	var extra_amb: Array[ImageTexture3D] = [null, null, null]
-	var extra_dir: Array[ImageTexture3D] = [null, null, null]
-	for k in range(3):
-		var at := ImageTexture3D.new()
-		var dt := ImageTexture3D.new()
-		at.create(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, false, extra_amb_imgs[k])
-		dt.create(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, false, extra_dir_imgs[k])
-		extra_amb[k] = at
-		extra_dir[k] = dt
-	_light_grid_ambient_1 = extra_amb[0]
-	_light_grid_ambient_2 = extra_amb[1]
-	_light_grid_ambient_3 = extra_amb[2]
-	_light_grid_direct_1 = extra_dir[0]
-	_light_grid_direct_2 = extra_dir[1]
-	_light_grid_direct_3 = extra_dir[2]
-	var style_tex := ImageTexture3D.new()
-	style_tex.create(Image.FORMAT_RGBA8, tex_w, tex_h, tex_d, false, style_imgs)
-	_light_grid_styles = style_tex
+	# Store raw bytes for CPU lookup and for BSPScene to build the Texture3Ds.
+	_light_grid_raw_slots = slots.duplicate()
+	_light_grid_styles_raw = style_bytes.duplicate()
+	_light_grid_dims = size
 
 
-# Many brushes end up being axis-aligned, generate a BoxShape
 func _try_box_from_convex_points(points: PackedVector3Array) -> Dictionary:
 	if points.size() != 8:
 		return {}  # can't be a box unless exactly 8 points
@@ -2808,22 +2795,6 @@ func _try_box_from_convex_points(points: PackedVector3Array) -> Dictionary:
 	}
 
 
-func _fog_parms_for_tex(tid: int) -> PackedFloat32Array:
-	var out := PackedFloat32Array([0.5, 0.5, 0.5, 1024.0])
-	_ensure_shader_library()
-	if !_shader_library or not _tex_ok(tid):
-		return out
-	var def = _shader_library.get_shader(_tex_name[tid])
-	if def == null or def.fogparms.size() < 3:
-		return out
-	out[0] = def.fogparms[0]
-	out[1] = def.fogparms[1]
-	out[2] = def.fogparms[2]
-	if def.fogparms.size() >= 4:
-		out[3] = maxf(def.fogparms[3], 1.0)
-	return out
-
-
 func _prepare_fog_volumes() -> void:
 	_fog_volumes.clear()
 	var us := maxf(float(options.get("unit_scale", 32.0)), 0.0001)
@@ -2843,12 +2814,18 @@ func _prepare_fog_volumes() -> void:
 		if bp.size() < 4:
 			_fog_volumes[ei] = empty
 			continue
-		var parms := _fog_parms_for_tex(tex_id)
-		var depth := maxf(parms[3] / us, 0.0001)
+		# Color and distance come from the shader. This only places the brush.
+		var info := Vector4(0.5, 0.5, 0.5, maxf(1024.0 / us, 0.0001))
+		_ensure_shader_library()
+		if _shader_library and _tex_ok(tex_id):
+			info = _shader_library.fog_volume_info(_tex_name[tex_id], us)
 		_fog_volumes[ei] = {
 			"planes": bp,
-			"info": Vector4(parms[0], parms[1], parms[2], depth),
+			"info": info,
 		}
+	# Materials are built after this, so the library must already hold the
+	# brush list the surface shaders sample.
+	_publish_fog_brushes()
 
 
 func _is_weapon_clip_name(texture_name: String) -> bool:
@@ -2975,6 +2952,25 @@ func _texture_fog_has_surface(tid: int) -> bool:
 		return false
 	var def = _shader_library.get_shader(_tex_name[tid])
 	return def != null and def.stages.size() > 0
+
+
+# Textured fog hull: FOG contents, cloud stages, not a liquid.
+# Volume-only fog has no stages and is skipped as a drawsurf.
+func _is_textured_fog_hull(tid: int) -> bool:
+	if not _tex_ok(tid):
+		return false
+	if not (_tex_contents[tid] & _cf_fog()):
+		return false
+	if _tex_contents[tid] & (_cf_lava() | _cf_slime() | _cf_water()):
+		return false
+	return _texture_fog_has_surface(tid)
+
+
+func _raise_fog_hull_priority(mat: Material) -> void:
+	var cursor := mat
+	while cursor != null:
+		cursor.render_priority = 126
+		cursor = cursor.next_pass
 
 
 func _is_clip_contents(cf: int, flags: int) -> bool:
@@ -3260,7 +3256,6 @@ func _fog_skin_uv(p: Vector3, n: Vector3) -> Vector2:
 
 
 func _add_fog_skin(parent: Node, bnum: int, tid: int) -> bool:
-	# Cloud stages on a fog shader are the hull skin. Liquids already draw.
 	if bnum < 0 or not _tex_ok(tid):
 		return false
 	if _tex_contents[tid] & (_cf_water() | _cf_slime() | _cf_lava()):
@@ -3309,12 +3304,7 @@ func _add_fog_skin(parent: Node, bnum: int, tid: int) -> bool:
 	return true
 
 
-func _add_fog_volumes(parent: Node) -> void:
-	if _fog_volumes.is_empty():
-		_prepare_fog_volumes()
-	var sh := load("res://addons/tech3bsp/shaders/q3_fog_fullscreen.gdshader") as Shader
-	if sh == null:
-		return
+func _pack_fog_brushes() -> Dictionary:
 	var infos := PackedVector4Array()
 	infos.resize(32)
 	var counts := PackedFloat32Array()
@@ -3357,8 +3347,54 @@ func _add_fog_volumes(parent: Node) -> void:
 		maxs[nvol] = Vector4(bmax.x, bmax.y, bmax.z, 0.0)
 		counts[nvol] = float(nplanes)
 		nvol += 1
+	return {
+		"info": infos,
+		"nplanes": counts,
+		"planes": packed,
+		"mins": mins,
+		"maxs": maxs,
+		"count": nvol,
+	}
+
+
+func _publish_fog_brushes() -> void:
+	_ensure_shader_library()
+	if _shader_library == null:
+		return
+	var packed := _pack_fog_brushes()
+	_shader_library.set_fog_brushes(
+		packed["info"], packed["nplanes"], packed["planes"],
+		packed["mins"], packed["maxs"], int(packed["count"])
+	)
+
+
+func _apply_entity_shader_rgba(node: Node, entity: Dictionary) -> void:
+	# refEntity.shaderRGBA. Map keys are _color / color; runtime tints set
+	# the same instance uniform. Alpha stays 1 when the map only wrote RGB.
+	if not entity.has("_color") and not entity.has("color"):
+		return
+	var col: Color = entity["_color"] if entity.has("_color") else entity["color"]
+	_set_entity_shader_rgba(node, Color(col.r, col.g, col.b, 1.0))
+
+
+func _set_entity_shader_rgba(node: Node, rgba: Color) -> void:
+	if node is GeometryInstance3D:
+		(node as GeometryInstance3D).set_instance_shader_parameter("tech3_entity_rgba", rgba)
+	for child in node.get_children():
+		_set_entity_shader_rgba(child, rgba)
+
+
+func _add_fog_volumes(parent: Node) -> void:
+	if _fog_volumes.is_empty():
+		_prepare_fog_volumes()
+	var sh := load("res://addons/tech3bsp/shaders/q3_fog_fullscreen.gdshader") as Shader
+	if sh == null:
+		return
+	var packed_fog := _pack_fog_brushes()
+	var nvol: int = packed_fog["count"]
 	if nvol == 0:
 		return
+	_publish_fog_brushes()
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	st.set_uv(Vector2(-1.0, -1.0))
@@ -3372,11 +3408,11 @@ func _add_fog_volumes(parent: Node) -> void:
 	var mat := ShaderMaterial.new()
 	mat.shader = sh
 	mat.render_priority = 120
-	mat.set_shader_parameter("t3_fs_info", infos)
-	mat.set_shader_parameter("t3_fs_nplanes", counts)
-	mat.set_shader_parameter("t3_fs_planes", packed)
-	mat.set_shader_parameter("t3_fs_mins", mins)
-	mat.set_shader_parameter("t3_fs_maxs", maxs)
+	mat.set_shader_parameter("t3_fs_info", packed_fog["info"])
+	mat.set_shader_parameter("t3_fs_nplanes", packed_fog["nplanes"])
+	mat.set_shader_parameter("t3_fs_planes", packed_fog["planes"])
+	mat.set_shader_parameter("t3_fs_mins", packed_fog["mins"])
+	mat.set_shader_parameter("t3_fs_maxs", packed_fog["maxs"])
 	mat.set_shader_parameter("t3_fs_count", nvol)
 	mesh.surface_set_material(0, mat)
 	var inst := MeshInstance3D.new()
@@ -3605,37 +3641,56 @@ func _add_collisions(mi: int, parent: Node) -> void:
 # get all the _entities that aren't lights or _worldspawn and...
 # put them in the scene!
 # ... if they're found in the entity map, that is.
-# using an ConfigFile here because it's readily reusable
+# Tech3Entities is a reusable classname -> PackedScene resource.
 # TODO: also provide an _entities directory option?
+func _load_entity_map() -> Tech3Entities:
+	var raw = options.get("entity_map")
+	if raw is Tech3Entities:
+		return raw
+	var path := ""
+	if raw is String:
+		path = String(raw).strip_edges()
+	elif raw is Resource:
+		push_error("tech3bsp: Entity map is not a Tech3Entities resource.")
+		return null
+	if path.is_empty():
+		push_error("tech3bsp: Failed to load entity map: missing Tech3Entities resource")
+		return null
+	if not ResourceLoader.exists(path):
+		push_error("tech3bsp: Failed to load entity map: %s" % path)
+		return null
+	var loaded = load(path)
+	if loaded is Tech3Entities:
+		return loaded
+	push_error("tech3bsp: Entity map is not a Tech3Entities resource: %s" % path)
+	return null
+
+
 func _add_entities() -> void:
-	var entity_map := ConfigFile.new()
-	var err := entity_map.load(options.entity_map)
-	if err != OK:
-		push_error("tech3bsp: Failed to load entity map: %s" % error_string(err))
-		return
-	if !entity_map.has_section("entities"):
-		push_error("tech3bsp: Entity map is missing [entities] section, abandoning entity import.")
+	var entity_map := _load_entity_map()
+	if entity_map == null:
 		return
 	for entity in _entities:
 		var entity_class: String = String(entity.get("classname", ""))
 		# Lights are handled elsewhere. info_null is a Radiant target and has no runtime node.
 		if entity_class.is_empty() or entity_class == "worldspawn" or entity_class == "light" or entity_class == "info_null":
 			continue
-		if !entity_map.has_section_key("entities", entity_class):
+		if !entity_map.scenes.has(entity_class):
 			if options.print_missing_entities:
 				push_warning("tech3bsp: %s not found in entity map, skipping." % entity_class)
 			continue
-		# probably will never hit this, still worth checking.
-		if !entity_map.get_value("entities", entity_class):
-			# throws its own error.
+		var packed: PackedScene = entity_map.packed_scene(entity_class)
+		if packed == null:
+			push_error("tech3bsp: Failed to load entity %s! Entity map entry is empty." % entity_class)
 			continue
 
-		var entity_path: String = entity_map.get_value("entities", entity_class)
-		if !FileAccess.file_exists(entity_path):
-			push_error("tech3bsp: Failed to load entity %s! Please verify path: %s" % [entity_class, entity_path])
+		var spawned := packed.instantiate()
+		if not (spawned is Node3D):
+			push_error("tech3bsp: Failed to load entity %s! Scene root is not Node3D." % entity_class)
+			if spawned:
+				spawned.free()
 			continue
-
-		var entity_scene: Node3D = load(entity_path).instantiate()
+		var entity_scene: Node3D = spawned
 		# most brush _entities seem to expect Vector3.ZERO
 		# for example doors use this and then move on global
 		# coordinates rather than relative.
@@ -3667,6 +3722,7 @@ func _add_entities() -> void:
 		if has_brush:
 			var model_index: int = entity["model"].substr(1).to_int()
 			_add_bsp_model(model_index, entity_scene)
+			_apply_entity_shader_rgba(entity_scene, entity)
 			_add_collisions(model_index, entity_scene)
 
 
@@ -3740,6 +3796,8 @@ func _put_patch_points_on_curve(ctrl: Array, width: int, height: int) -> void:
 
 
 # R_SubdividePatchToGrid. patch_detail is r_subdivisions in Q3 units.
+# Purposefully different than patch collision generation
+# So visuals more closely match stock engines
 func _subdivide_patch_to_grid(fi: int, r_subdiv: float) -> Dictionary:
 	var empty := { "width": 0, "height": 0, "ctrl": [] }
 	var width := _face_patch_w[fi]
@@ -4040,6 +4098,7 @@ func _stitch_patch_grids(jobs: Array) -> void:
 					snap * 2.0
 				)
 
+
 func _emit_patch_grid(fi: int, surface: Dictionary, vertex_color: bool, grid: Dictionary) -> void:
 	var st: SurfaceTool = surface.st
 	var gw: int = int(grid.get("width", 0))
@@ -4296,6 +4355,10 @@ func _add_autosprite_face(fi: int, parent: Node, vertex_color: bool) -> void:
 				zn = zn.normalized()
 			inst.basis = Basis(right, up, zn)
 			inst.set_instance_shader_parameter("sprite_axis", right)
+		inst.cast_shadow = Tech3BSPReader.bsp_shadow_casting(
+			bool(options.get("import_lightmaps", true)),
+			_texture_is_sky(_face_tex[fi])
+		)
 		_add_to_bsp_scene(inst, true, parent)
 
 
@@ -4309,6 +4372,18 @@ func _texture_needs_own_mesh(texture_id: int) -> bool:
 	if !_shader_library:
 		return false
 	return _shader_library.needs_isolated_draw_mesh(_tex_name[texture_id])
+
+
+func _texture_is_sky(texture_id: int) -> bool:
+	if not _tex_ok(texture_id):
+		return false
+	if _tex_flags[texture_id] & _sf_sky():
+		return true
+	_ensure_shader_library()
+	if !_shader_library:
+		return false
+	var def = _shader_library.get_shader(_tex_name[texture_id])
+	return def != null and def.is_sky
 
 
 func _generate_surface(s: Dictionary, texture_id: int, lightmap_id: int, transparent := false, use_lm := true) -> Dictionary:
@@ -4333,6 +4408,7 @@ func _generate_surface(s: Dictionary, texture_id: int, lightmap_id: int, transpa
 			"st": st,
 			"vertex_count": 0,
 			"transparent": transparent,
+			"sky": _texture_is_sky(texture_id),
 			"material": mat,
 		}
 	return s[key]
@@ -4345,7 +4421,7 @@ func _bind_committed_material(mesh: ArrayMesh, surface_index: int, mat: Material
 		mesh.surface_set_material(surface_index, mat)
 
 
-func _create_bsp_mesh_instance(mesh: ArrayMesh, parent: Node) -> void:
+func _create_bsp_mesh_instance(mesh: ArrayMesh, parent: Node, is_sky: bool = false) -> void:
 	if !mesh or mesh.get_surface_count() == 0:
 		return
 	
@@ -4355,6 +4431,13 @@ func _create_bsp_mesh_instance(mesh: ArrayMesh, parent: Node) -> void:
 	
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
+	# Sky sun and _sun lights need outer BSP faces to cast even when those
+	# faces are backside-culled. The lightmapped entity shadow light keeps
+	# the default ON setting. Sky surfaces cast no shadows.
+	mi.cast_shadow = Tech3BSPReader.bsp_shadow_casting(
+		bool(options.get("import_lightmaps", true)),
+		is_sky
+	)
 
 	_add_to_bsp_scene(mi, true, parent)
 
@@ -4674,14 +4757,14 @@ func _add_bsp_model(mi: int, parent: Node) -> void:
 		st.optimize_indices_for_cache()
 		# IBSP stores no tangents. One call covers both commit paths.
 		if _deluxe_active or _want_tangents:
-			# TODO: sometimes tangent generation is screwy, investigate
+			# TODO: sometimes tangent generation is screwy (Nexuiz maps), investigate
 			st.generate_tangents()
-		if options.split_mesh or surfaces[id].transparent:
+		if options.split_mesh or surfaces[id].transparent or bool(surfaces[id].get("sky", false)):
 			var mesh := st.commit()
 			st.clear()
 			if mesh and mesh.get_surface_count() > 0:
 				_bind_committed_material(mesh, mesh.get_surface_count() - 1, surfaces[id].get("material", null) as Material)
-				_create_bsp_mesh_instance(mesh, parent)
+				_create_bsp_mesh_instance(mesh, parent, bool(surfaces[id].get("sky", false)))
 			continue
 		if current_mesh.get_surface_count() >= RenderingServer.MAX_MESH_SURFACES:
 			_create_bsp_mesh_instance(current_mesh, parent)
@@ -4804,6 +4887,89 @@ func _add_lights() -> void:
 		_add_to_bsp_scene(light_node, true)
 
 
+func _map_has_sun_light() -> bool:
+	return Tech3BSPReader.entities_have_sun_light(_entities)
+
+
+# First sky shader the map actually uses that stored q3map_sun / q3map_sunext
+# / sun. Faces win over unused SURF_SKY textures. Several used skies: first
+# face order, then leftover sky textures.
+func _find_used_sky_sun_def():
+	_ensure_shader_library()
+	if !_shader_library:
+		return null
+	var seen: Dictionary = {}
+	var chosen = null
+	var sun_count := 0
+	for fi in _face_tex.size():
+		if _face_tex[fi] < 0 or _face_tex[fi] >= _tex_name.size():
+			continue
+		var tname: String = _tex_name[_face_tex[fi]]
+		if seen.has(tname):
+			continue
+		seen[tname] = true
+		var def = _shader_library.get_shader(tname)
+		if def == null or def.sun_params.size() < 6:
+			continue
+		if not def.is_sky and not (_tex_ok(_face_tex[fi]) and (_tex_flags[_face_tex[fi]] & _sf_sky())):
+			continue
+		sun_count += 1
+		if chosen == null:
+			chosen = def
+	for i in _tex_flags.size():
+		if not (_tex_flags[i] & _sf_sky()):
+			continue
+		var tname: String = _tex_name[i]
+		if seen.has(tname):
+			continue
+		seen[tname] = true
+		var def = _shader_library.get_shader(tname)
+		if def == null or def.sun_params.size() < 6:
+			continue
+		sun_count += 1
+		if chosen == null:
+			chosen = def
+	if chosen != null and sun_count > 1:
+		print("tech3bsp: %d sky shaders define a sun; using '%s'" % [sun_count, chosen.name])
+	return chosen
+
+
+# No-lightmap maps have no baked sun. If the sky shader stored sun settings
+# and no _sun light overrides them, spawn a DirectionalLight3D from those
+# settings. The entity shadow light stays a simple caster and skips this.
+func _add_sky_sun() -> void:
+	var import_lm := bool(options.get("import_lightmaps", true))
+	var shadow_light := bool(options.get("entity_shadow_light", false))
+	if import_lm or shadow_light or _map_has_sun_light():
+		return
+	var def = _find_used_sky_sun_def()
+	if def == null:
+		return
+	if not Tech3BSPReader.should_create_sky_sun(import_lm, shadow_light, false, def.sun_params):
+		return
+	var params: PackedFloat32Array = def.sun_params
+	var intensity: float = params[3]
+	var degrees: float = params[4]
+	var elevation: float = params[5]
+	var light := DirectionalLight3D.new()
+	light.name = "SkySun"
+	light.basis = Tech3BSPReader.q3_sun_light_basis(degrees, elevation)
+	light.light_color = Tech3BSPReader.q3_sun_color(params)
+	light.light_energy = Tech3BSPReader.q3_sun_energy(
+		intensity,
+		float(options.get("light_brightness_multiplier", 1.0))
+	)
+	light.shadow_enabled = true
+	light.light_bake_mode = Light3D.BAKE_STATIC
+	# Double-sided BSP shadows are set on the draw meshes. Godot has no
+	# per-light double-sided flag; SHADOW_CASTING_SETTING_DOUBLE_SIDED is
+	# what lets backside-culled outer faces cast for this sun.
+	_add_to_bsp_scene(light, true)
+	print("tech3bsp: sky sun from '%s' (%.0f deg, %.0f elev, intensity %.1f)" % [
+		def.name, degrees, elevation, intensity
+	])
+
+
 # Black directional so lightmapped world stays on the lightmap path
 # (shaders match LIGHT_COLOR == 0) while dynamics on vis 2+ still cast
 # onto the BSP. World itself does not cast.
@@ -4836,57 +5002,144 @@ func _add_world_light() -> void:
 	_add_to_bsp_scene(directional_light, true)
 
 
-# TODO: This may be slow with lots of flares, should test more
-# or find a way to do it with MultiMeshes
-# TODO: make a better default flare texture...
+## True when this BSP format's engine sizes flares in world units.
+## IBSP 46 (Quake 3 / TA / STVEF) and IBSP 47 (RtCW / Enemy Territory)
+## use screen-size ocular flares. RBSP (JK2 / JA / SoF2) uses the Jedi
+## Academy portalRange world-radius path.
+## Usage: Tech3BSPReader.uses_world_radius_flares("IBSP", 47)
+static func uses_world_radius_flares(magic: String, version: int) -> bool:
+	if magic == "RBSP":
+		return true
+	# IBSP 46 and 47 both keep the Quake 3 screen-size path.
+	if magic == "IBSP" and (version == 46 or version == 47):
+		return false
+	return false
+
+
+func _uses_raven_flares() -> bool:
+	return uses_world_radius_flares("RBSP" if _is_rbsp else "IBSP", _bsp_version)
+
+
+func _remap_flare_shader(shader_name: String) -> String:
+	if _bsp_scene == null or not _bsp_scene.has_meta("tech3_shader_remaps"):
+		return shader_name
+	var key := shader_name.replace("\\", "/").to_lower()
+	var pairs = _bsp_scene.get_meta("tech3_shader_remaps")
+	if not (pairs is Array):
+		return shader_name
+	for pair in pairs:
+		if not (pair is Dictionary):
+			continue
+		var cls := str(pair.get("classname", ""))
+		var tn := str(pair.get("targetname", ""))
+		if cls != "trigger_always" and not tn.is_empty():
+			continue
+		if str(pair.get("old", "")).replace("\\", "/").to_lower() == key:
+			return str(pair.get("new", shader_name))
+	return shader_name
+
+
+func _flare_texture(shader_name: String) -> Texture2D:
+	_ensure_shader_library()
+	var names: PackedStringArray = []
+	if _shader_library:
+		var stage_map := _shader_library.flare_stage_map(shader_name)
+		if stage_map != "":
+			names.append(stage_map)
+		var def = _shader_library.get_shader(shader_name)
+		if def != null and str(def.q3map_flare) != "":
+			var flare_map := _shader_library.flare_stage_map(str(def.q3map_flare))
+			if flare_map != "":
+				names.append(flare_map)
+			names.append(str(def.q3map_flare))
+	names.append(shader_name)
+	names.append("flareShader")
+	names.append("gfx/misc/flare")
+	for candidate in names:
+		if _shader_library:
+			var tex := _shader_library.resolve_texture(candidate)
+			if tex:
+				return tex
+		var pack_tex := Tech3Pk3.resolve_texture(candidate)
+		if pack_tex:
+			return pack_tex
+	return load("res://addons/tech3bsp/textures/bsp_flare.png")
+
+
 func _add_billboards(mi: int, parent: Node) -> void:
-	var billboards := {}
 	var flare_scene: PackedScene = load("res://addons/tech3bsp/examples/billboard_example.tscn")
-	
-	var set_billboard := func(texture_id: int) -> Dictionary:
-		return {
-			"texture_id": texture_id,
-			"color": Color.WHITE,
-			"positions": PackedVector3Array()
-		}
+	var raven := _uses_raven_flares()
+	var us := maxf(float(options.get("unit_scale", 32.0)), 0.0001)
+	_ensure_shader_library()
 
 	for fi in range(_model_face[mi], _model_face[mi] + _model_num_faces[mi]):
 		if _face_type[fi] != FACE_TYPE.BILLBOARD:
 			continue
-		
+
 		var texture_id := _face_tex[fi]
-		
 		# maps compiled with "-skyfix" will create 6 special BILLBOARD
 		# type faces to work around an old graphics driver bug. I'm pretty sure
 		# we can just ignore them completely...
-		var texture_name := _tex_name[texture_id]
-		
+		var texture_name := _tex_name[texture_id] if _tex_ok(texture_id) else ""
 		if texture_name.begins_with("half_"):
 			continue
-		
-		# the flare color seems to be stored in lm_vecs, so weird
+
+		var shader_name := _remap_flare_shader(texture_name.replace("\\", "/"))
+		# IBSP/RBSP MST_FLARE: lightmapVecs[0] is color, lightmapVecs[2] is normal.
 		var flare_color: Vector3 = _face_lm_vec0[fi]
-
 		var color := Color(flare_color.x, flare_color.y, flare_color.z)
+		var normal: Vector3 = _face_normal[fi]
+		var portal_range := 0.0
+		if _shader_library:
+			portal_range = _shader_library.flare_portal_range(shader_name)
 
-		var key := str(texture_id, "|", color)
+		var flare: MeshInstance3D = flare_scene.instantiate()
+		flare.color = color
+		flare.flare_normal = normal
+		flare.portal_range = portal_range
+		flare.raven_mode = raven
+		flare.unit_scale = us
+		flare.set_meta("tech3_flare", true)
+		flare.set_meta("tech3_shader", shader_name)
+		_add_to_bsp_scene(flare, true, parent)
+		var origin: Vector3 = _face_lm_origin[fi]
+		if raven and normal.length() > 0.0001:
+			# Raven RB_SurfaceFlare lifts the quad 3 Quake units along the normal.
+			origin += normal.normalized() * (3.0 / us)
+		flare.position = origin
+		if flare.has_method("set_flare_texture"):
+			flare.set_flare_texture(_flare_texture(shader_name))
+		elif flare.get_surface_override_material(0) is ShaderMaterial:
+			var mat := flare.get_surface_override_material(0) as ShaderMaterial
+			mat.set_shader_parameter("albedo_tex", _flare_texture(shader_name))
 
-		if not billboards.has(key):
-			billboards[key] = set_billboard.call(texture_id)
-		
-		billboards[key].color = color
-		billboards[key].positions.append(_face_lm_origin[fi])
 
-	for b: Dictionary in billboards.values():
-		for p in b.positions:
-			var flare: MeshInstance3D = flare_scene.instantiate()
-			flare.color = b.color
-			_add_to_bsp_scene(flare, true, parent)
-			flare.position = p
+func _skip_occluder_face(fi: int) -> bool:
+	if _face_type[fi] == FACE_TYPE.BILLBOARD or _face_type[fi] == FACE_TYPE.NONE:
+		return true
+	var texture_id := _face_tex[fi]
+	if _skip_drawsurf(texture_id):
+		return true
+	# Sky faces are not solid occluders, whether they stay drawn or skybox
+	# import drops them after _prepare_skybox.
+	if _tex_ok(texture_id) and (_tex_flags[texture_id] & _sf_sky()):
+		return true
+	if _texture_billboard_mode(texture_id) != 0 and (
+			_face_type[fi] == FACE_TYPE.POLYGON or _face_type[fi] == FACE_TYPE.MESH
+			or _face_type[fi] == FACE_TYPE.FOLIAGE or _face_type[fi] == FACE_TYPE.PATCH):
+		return true
+	var occ_cf: int = _tex_contents[texture_id] if _tex_ok(texture_id) else 0
+	if occ_cf & (_cf_translucent() | _cf_water() | _cf_slime() | _cf_lava() | _cf_fog()):
+		return true
+	if _texture_needs_own_mesh(texture_id):
+		return true
+	_ensure_shader_library()
+	if _shader_library and _tex_ok(texture_id) \
+			and _shader_library.shader_skips_occlusion(_tex_name[texture_id]):
+		return true
+	return false
 
 
-# FIXME: *some* transparent surfaces still end up with occluders.
-# need to locate all instances where alpha is used and skip those.
 func _add_occluder() -> void:
 	var occluder_vertices := PackedVector3Array()
 	var occluder_indices := PackedInt32Array()
@@ -4895,15 +5148,10 @@ func _add_occluder() -> void:
 	var stride := SUBDIVISIONS + 1
 	var offset := 0
 
+	_ensure_shader_library()
+
 	for fi in range(_model_face[0], _model_face[0] + _model_num_faces[0]):
-		if _face_type[fi] == FACE_TYPE.BILLBOARD or _face_type[fi] == FACE_TYPE.NONE:
-			continue
-
-		if _skip_drawsurf(_face_tex[fi]):
-			continue
-
-		var occ_cf: int = _tex_contents[_face_tex[fi]] if _tex_ok(_face_tex[fi]) else 0
-		if occ_cf & (_cf_translucent() | _cf_water() | _cf_slime() | _cf_lava() | _cf_fog()):
+		if _skip_occluder_face(fi):
 			continue
 
 		if _face_type[fi] == FACE_TYPE.PATCH:
@@ -5015,6 +5263,30 @@ func _worldspawn_flag(key: String) -> bool:
 	return v in ["1", "true", "yes", "on"]
 
 
+func _apply_worldspawn_sky() -> void:
+	# Q2 / FTE worldspawn sky keys. Rotation is applied to the sky shaders
+	# this addon already draws. The sky name is used only when the existing
+	# six-face cubemap loader finds the images in the user directory / PK3.
+	var parsed := Tech3BSPReader.parse_worldspawn_sky(_worldspawn if _worldspawn else {})
+	if _bsp_scene:
+		_bsp_scene.sky_name = String(parsed["sky"])
+		_bsp_scene.sky_rotate = float(parsed["skyrotate"])
+		_bsp_scene.sky_axis = parsed["skyaxis"]
+		_bsp_scene.sky_autorotate = bool(parsed["skyautorotate"])
+		_bsp_scene.apply_sky_rotation()
+	var sky_name := String(parsed["sky"])
+	if sky_name == "":
+		return
+	_ensure_shader_library()
+	if !_shader_library:
+		print("tech3bsp: worldspawn sky '%s' unused (shader library off)" % sky_name)
+		return
+	if _shader_library.apply_worldspawn_sky_name(sky_name):
+		print("tech3bsp: worldspawn sky '%s'" % sky_name)
+	else:
+		print("tech3bsp: worldspawn sky '%s' has no six-face images in the user directory" % sky_name)
+
+
 func _prepare_skybox() -> void:
 	# Author choice. has_skybox on worldspawn overrides the import option.
 	# True drops SURF_SKY and wraps the map in the sky shader box.
@@ -5089,7 +5361,7 @@ func _add_sky_box() -> void:
 	mi.mesh = box
 	mi.position = aabb.get_center()
 	mi.material_override = mat
-	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	mi.cast_shadow = Tech3BSPReader.bsp_shadow_casting(bool(options.get("import_lightmaps", true)), true)
 	mi.extra_cull_margin = aabb.size.length()
 	_add_to_bsp_scene(mi)
 	print("tech3bsp: sky box from '%s'" % def.name)
@@ -5126,6 +5398,7 @@ func read_bsp_bytes(data: PackedByteArray, source_name: String = "memory.bsp") -
 	var magic := _bsp_file.get_buffer(4).get_string_from_ascii()
 	var version := _bsp_file.get_32()
 	_is_rbsp = magic == "RBSP"
+	_bsp_version = version
 	if magic != "IBSP" and magic != "RBSP":
 		push_error("tech3bsp: %s is not a supported BSP file!" % magic)
 		_bsp_file.close()
@@ -5173,37 +5446,41 @@ func read_bsp_bytes(data: PackedByteArray, source_name: String = "memory.bsp") -
 	data = PackedByteArray()
 
 	_bsp_scene.worldspawn = _worldspawn
+	_bsp_scene.unit_scale = maxf(float(options.get("unit_scale", 32.0)), 0.0001)
+	_bsp_scene.flare_size = float(options.get("flare_size", 40.0))
+	_bsp_scene.flare_coeff = float(options.get("flare_coeff", 150.0))
+	_bsp_scene.raven_flares = _uses_raven_flares()
+	_bsp_scene.flares_enabled = true
+	_apply_worldspawn_sky()
 	_apply_worldspawn_style_waves()
 	_bind_ibsp_style_stages()
 
 	if lg_mode != LIGHTGRID_NONE:
-		_bsp_scene.light_grid_ambient = _light_grid_ambient
-		_bsp_scene.light_grid_ambient_1 = _light_grid_ambient_1
-		_bsp_scene.light_grid_ambient_2 = _light_grid_ambient_2
-		_bsp_scene.light_grid_ambient_3 = _light_grid_ambient_3
-		_bsp_scene.light_grid_styles = _light_grid_styles
+		if lg_mode == LIGHTGRID_AMBIENT:
+			# Zero the direct RGB bytes (offsets 3–5) in every slot so the
+			# shader textures and sample_lightgrid both report no directional
+			# contribution. Ambient stays intact for CPU queries.
+			# PackedByteArray is a value type, so reassign after editing.
+			for si in _light_grid_raw_slots.size():
+				var slot: PackedByteArray = _light_grid_raw_slots[si]
+				var i := 3
+				while i + 2 < slot.size():
+					slot[i] = 0
+					slot[i + 1] = 0
+					slot[i + 2] = 0
+					i += 8
+				_light_grid_raw_slots[si] = slot
 		_bsp_scene.light_grid_normalize = _light_grid_normalize
 		_bsp_scene.light_grid_offset = _light_grid_offset
-		if lg_mode == LIGHTGRID_FULL:
-			_bsp_scene.light_grid_direct = _light_grid_direct
-			_bsp_scene.light_grid_cartesian = _light_grid_cartesian
-			_bsp_scene.light_grid_direct_1 = _light_grid_direct_1
-			_bsp_scene.light_grid_direct_2 = _light_grid_direct_2
-			_bsp_scene.light_grid_direct_3 = _light_grid_direct_3
-		else:
-			# Ambient only. Black dummies keep the entity shaders compiling
-			# and produce zero directional contribution.
-			var black := _black_grid_tex()
-			_bsp_scene.light_grid_direct = black
-			_bsp_scene.light_grid_cartesian = black
-			_bsp_scene.light_grid_direct_1 = black
-			_bsp_scene.light_grid_direct_2 = black
-			_bsp_scene.light_grid_direct_3 = black
+		_bsp_scene.light_grid_raw_slots = _light_grid_raw_slots
+		_bsp_scene.light_grid_styles_raw = _light_grid_styles_raw
+		_bsp_scene.light_grid_dims = _light_grid_dims
+		_bsp_scene.light_grid_srgb = _tech3_srgb
+
+	_prepare_skybox()
 
 	if options.occlusion_culling:
 		_add_occluder()
-
-	_prepare_skybox()
 
 	_prepare_fog_volumes()
 	_add_bsp_model(0, _bsp_scene)
@@ -5219,6 +5496,8 @@ func read_bsp_bytes(data: PackedByteArray, source_name: String = "memory.bsp") -
 		_add_billboards(0, _bsp_scene)
 	if options.import_lightmaps:
 		_add_world_light()
+	else:
+		_add_sky_sun()
 	_add_sky_box()
 	
 	_bsp_scene.name = source_name.get_file().get_basename()

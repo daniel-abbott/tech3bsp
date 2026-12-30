@@ -1,0 +1,14 @@
+[gd_resource type="Resource" script_class="Tech3Entities" format=3 uid="uid://cxoad7e5r8wcl"]
+
+[ext_resource type="Script" uid="uid://bm4x3hr75exgs" path="res://addons/tech3bsp/tech3_entities.gd" id="1_map"]
+[ext_resource type="PackedScene" uid="uid://cpqme6xodlirm" path="res://addons/tech3bsp/examples/func_static.tscn" id="2_static"]
+[ext_resource type="PackedScene" uid="uid://cnrx0u2l7vr5r" path="res://addons/tech3bsp/examples/func_door.tscn" id="3_door"]
+[ext_resource type="PackedScene" uid="uid://daharohu568gg" path="res://addons/tech3bsp/examples/trigger_example.tscn" id="4_trigger"]
+
+[resource]
+script = ExtResource("1_map")
+scenes = Dictionary[String, PackedScene]({
+"func_door": ExtResource("3_door"),
+"func_static": ExtResource("2_static"),
+"trigger_multiple": ExtResource("4_trigger")
+})

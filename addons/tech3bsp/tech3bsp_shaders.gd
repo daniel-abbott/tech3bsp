@@ -7,7 +7,8 @@ extends RefCounted
 #   1. Parse a q3/rbsp script into ShaderDef stages. Keywords are format-agnostic.
 #   2. _stage_opcode turns each stage into one opcode.
 #   3. _plan_passes folds stages that share dest=accum and splits when dest
-#      is the framebuffer. depthFunc equal stays in the pass that wrote depth.
+#      is the framebuffer. depthFunc equal stays with the pass that wrote
+#      depth. An equal stage with no earlier depth writer tests scene depth.
 #   4. _analyze_pass decides blend, cutout, and whether light() runs.
 #   5. _emit_pass writes one Godot shader. Extra passes are next_pass.
 # A $lightmap stage with no atlas is whiteimage. The pass still compiles;
@@ -71,6 +72,7 @@ const SRC_CLAMPMAP := 1
 const SRC_ANIMMAP := 2
 const SRC_LIGHTMAP := 3
 const SRC_WHITEIMAGE := 4
+const SRC_VIDEO := 5 # videomap: clamped cinematic frame, not a still image
 
 # Resource paths written this import (so EditorImportPlugin can register them)
 static var generated_resource_paths: PackedStringArray = []
@@ -88,6 +90,9 @@ var _converted_shader_path: String = "res://shaders/tech3/{shader_name}.gdshader
 var _converted_material_path: String = "res://materials/{texture_name}.material"
 var _overwrite_converted: bool = false
 var _unit_scale: float = 32.0
+# Q3 r_overBrightBits. identityLight is 1/(1<<bits). Default 1, so a
+# full-scale rgbGen wave stays 1 after the framebuffer scale.
+var _overbright_bits: int = 1
 var _import_lightmaps: bool = true
 var _emit_deluxe: bool = false
 var deluxe_modelspace: bool = true
@@ -104,6 +109,7 @@ var _shader_cache_hits: int = 0
 var _shader_cache_misses: int = 0
 var _shader_disk_hits: int = 0
 var _sky_cubes: Dictionary = {} # farbox prefix -> Cubemap
+var _water_ripple_tex: Texture2D = null
 var directory_map: Dictionary = {} # lowercase stem -> res:// path
 var _tex_cache: Dictionary = {} # cleaned path -> Texture2D
 var _has_cache: Dictionary = {} # cleaned path -> bool, no decode
@@ -112,6 +118,15 @@ var _has_cache: Dictionary = {} # cleaned path -> bool, no decode
 # worldspawn did not already define.
 var style_stage_ids: PackedInt32Array = PackedInt32Array()
 var harvested_style_waves: Dictionary = {} # int -> wave dict
+# Packed fog brushes, same layout as the fullscreen fog pass. Surface
+# shaders that adjust blended stages read these. Count 0 leaves the
+# factor at 0 so the multiply is 1.
+var fog_brush_count: int = 0
+var fog_brush_info := PackedVector4Array()
+var fog_brush_nplanes := PackedFloat32Array()
+var fog_brush_planes := PackedVector4Array()
+var fog_brush_mins := PackedVector4Array()
+var fog_brush_maxs := PackedVector4Array()
 
 
 class ShaderDef:
@@ -150,15 +165,24 @@ class ShaderDef:
 	var water_reflect_distort: float = 0.0
 	var water_refract_rgb: Vector3 = Vector3.ONE
 	var water_reflect_rgb: Vector3 = Vector3.ONE
+	var water_reflect_min: float = 0.0
+	var water_reflect_max: float = 1.0
+	var water_alpha: float = 1.0
+	var water_scroll: Vector2 = Vector2.ZERO
+	var water_scroll_on: bool = false
 	var refract_on: bool = false
 	var refract_rgb: Vector3 = Vector3.ONE
 	var refract_alpha: float = 0.0
 	var entity_mergable: bool = false
 	var portal: bool = false
+	# alphaGen portal range. 0 = unset. Q3 fills 256 when the arg is missing.
+	var portal_range: float = 0.0
+	# q3map_flare / q3map_flareShader name. Compile-time; runtime uses the BSP face shader.
+	var q3map_flare: String = ""
 	var tech3_surfacelight: float = 0.0
 	var tech3_lightimage: String = ""
 	var no_tc: bool = false
-	var clamp_time: float = 0.0 # Raven: wrap shader clock, 0 = free run
+	var clamp_time: float = 0.0 # freeze the shader clock once it reaches this, 0 = free run
 	var q3map_material: String = ""
 	var q3map_lightstyle: int = 0
 	var light_color: PackedFloat32Array = PackedFloat32Array()
@@ -242,6 +266,7 @@ func configure_from_options(options: Dictionary, bsp_file_path: String) -> void:
 	))
 	_overwrite_converted = bool(options.get("overwrite_converted_shaders", false))
 	_unit_scale = float(options.get("unit_scale", 32.0))
+	_overbright_bits = clampi(int(options.get("overbright_bits", 1)), 0, 8)
 	_import_lightmaps = bool(options.get("import_lightmaps", true))
 	generated_resource_paths = PackedStringArray()
 	_material_cache.clear()
@@ -283,18 +308,69 @@ func load_scripts() -> void:
 
 
 func _load_pk3_scripts() -> void:
+	var loaded: Dictionary = {}
+	var list_inner := _pk3_shaderlist_path()
+	if list_inner != "":
+		var listed := _shaderlist_entries_from_text(_text_from_bytes(Tech3Pk3.resolve_bytes(list_inner)))
+		var list_dir := list_inner.get_base_dir()
+		for base in listed:
+			var resolved := _resolve_listed_pk3_shader(base, list_dir)
+			if resolved != "":
+				_parse_pk3_shader(resolved, loaded)
+			else:
+				push_warning("tech3bsp_shaders: shaderlist entry not found: %s" % base)
+	# Disk discovery also scans maps/. Keep pack loading aligned with that.
 	for prefix in ["scripts/", "shaders/", "maps/"]:
 		for inner in Tech3Pk3.list_mounted(prefix):
 			var lower := String(inner).to_lower()
+			if loaded.has(lower):
+				continue
 			if not (lower.ends_with(".shader") or lower.ends_with(".shader.txt")):
 				continue
-			var raw := Tech3Pk3.resolve_bytes(inner)
-			var text := _text_from_bytes(raw)
-			if text == "":
-				continue
-			_parse_text(text, "pk3://" + inner)
-			if not _loaded_files.has("pk3://" + inner):
-				_loaded_files.append("pk3://" + inner)
+			_parse_pk3_shader(String(inner), loaded)
+
+
+func _pk3_shaderlist_path() -> String:
+	for candidate in [
+		"scripts/shaderlist.txt",
+		"shaders/shaderlist.txt",
+		"maps/shaderlist.txt",
+	]:
+		if Tech3Pk3.resolve_has(candidate):
+			return candidate
+	return ""
+
+
+func _resolve_listed_pk3_shader(base: String, list_dir: String) -> String:
+	var names: PackedStringArray = [base]
+	if not base.ends_with(".shader"):
+		names.append(base + ".shader")
+	var roots: PackedStringArray = []
+	if list_dir != "":
+		roots.append(list_dir)
+	for prefix in ["scripts", "shaders", "maps"]:
+		if not roots.has(prefix):
+			roots.append(prefix)
+	for root in roots:
+		for name in names:
+			var inner := String(root).path_join(name)
+			if Tech3Pk3.resolve_has(inner):
+				return inner
+	return ""
+
+
+func _parse_pk3_shader(inner: String, loaded: Dictionary) -> void:
+	var key := inner.to_lower()
+	if loaded.has(key):
+		return
+	loaded[key] = true
+	var raw := Tech3Pk3.resolve_bytes(inner)
+	var text := _text_from_bytes(raw)
+	if text == "":
+		return
+	_parse_text(text, "pk3://" + inner)
+	if not _loaded_files.has("pk3://" + inner):
+		_loaded_files.append("pk3://" + inner)
 
 
 ## True if a Q3/Raven shader script was parsed under this name (case-insensitive).
@@ -307,6 +383,96 @@ func has_shader(shader_name: String) -> bool:
 ## Usage: var def := lib.get_shader("textures/sfx/jumppad")
 func get_shader(shader_name: String) -> ShaderDef:
 	return _lookup(shader_name)
+
+
+## First drawable map on a flare shader, or the editor image. Empty if unknown.
+## Usage: var path := lib.flare_stage_map("flareShader-wide")
+func flare_stage_map(shader_name: String) -> String:
+	var def := _lookup(shader_name)
+	if def == null:
+		return ""
+	for st in def.stages:
+		if st.is_lightmap or st.maps.is_empty():
+			continue
+		var map := str(st.maps[0]).strip_edges()
+		if map != "" and not map.begins_with("$"):
+			return map
+	if def.editor_image != "":
+		return def.editor_image
+	if def.q3map_flare != "" and _norm_name(def.q3map_flare) != _norm_name(shader_name):
+		return flare_stage_map(def.q3map_flare)
+	return ""
+
+
+## Raven flare radius from alphaGen portal. 0 if the shader has no portal range.
+## Usage: var radius := lib.flare_portal_range("flareShader")
+func flare_portal_range(shader_name: String) -> float:
+	var def := _lookup(shader_name)
+	if def == null:
+		return 0.0
+	return def.portal_range
+
+
+## True when this shader must not contribute solid occlusion triangles.
+## See-through coverage, liquids, sky, portals, sprites, cutouts, and
+## thin decals / fog skins are excluded. Opaque lightmap+filter walls stay.
+## Usage: if lib.shader_skips_occlusion(tex_name)
+func shader_skips_occlusion(shader_name: String) -> bool:
+	var def := _lookup(shader_name)
+	if def == null:
+		return false
+	if def.is_trans or def.is_water or def.is_slime or def.is_lava:
+		return true
+	if def.is_fog or def.is_sky or def.portal:
+		return true
+	if def.billboard != 0:
+		return true
+	if def.surfaceparms.has("nonsolid"):
+		return true
+	if def.sort == SORT_ADDITIVE or def.sort == SORT_MULTIPLICATIVE:
+		return true
+	if def.sort_order >= 9.0:
+		return true
+	if _def_polygon_offset_decal(def):
+		return true
+	if _def_cutout_index(def) >= 0:
+		return true
+	var first: StageDef = null
+	for st in def.stages:
+		if _stage_is_lighting_lightmap(st) or _stage_is_style_lightmap(st):
+			continue
+		first = st
+		break
+	if first == null:
+		return false
+	if first.alpha_func != ALPHA_NONE:
+		return true
+	if _stage_is_alpha_blend(first) or _stage_is_add_blend(first):
+		return true
+	# $lightmap then blendFunc filter is the opaque world stack. A filter /
+	# detail / inverse-modulate first stage with no lightmap is a framebuffer
+	# blend (FinishShader) and must not occlude.
+	if _lighting_lightmap_index(def) < 0:
+		if _stage_is_modulate(first) or _stage_is_dstcolor_one(first) \
+				or _stage_is_detail(first) or _stage_is_inv_modulate(first):
+			return true
+	return false
+
+
+## Q3 fogparms as the fullscreen fog uniform.
+## xyz is the fog color in 0..1. w is depthForOpaque in Godot units
+## (the quake distance divided by unit_scale). The fog shader fades with
+## sqrt(span / w). No fogparms, or an unknown shader, is grey at 1024 quake units.
+func fog_volume_info(shader_name: String, unit_scale: float = -1.0) -> Vector4:
+	var us := unit_scale if unit_scale > 0.0 else maxf(_unit_scale, 0.0001)
+	var rgb := Vector3(0.5, 0.5, 0.5)
+	var dist := 1024.0
+	var def := _lookup(shader_name)
+	if def != null and def.fogparms.size() >= 3:
+		rgb = Vector3(def.fogparms[0], def.fogparms[1], def.fogparms[2])
+		if def.fogparms.size() >= 4:
+			dist = maxf(def.fogparms[3], 1.0)
+	return Vector4(rgb.x, rgb.y, rgb.z, maxf(dist / us, 0.0001))
 
 
 ## True when this shader must be its own MeshInstance (Godot blend_mix /
@@ -352,7 +518,27 @@ func needs_isolated_draw_mesh(shader_name: String) -> bool:
 	return false
 
 
+## Fog hulls with cloud stages draw after the fullscreen FogPass (120).
+## Q3 sorts those shaders as SS_BLEND0, after SS_FOG. Volume-only fog
+## has no stages and never builds a material. Liquids keep their own sort.
+func _def_is_textured_fog_hull(def: ShaderDef) -> bool:
+	if def == null or not def.is_fog or def.stages.is_empty():
+		return false
+	if def.is_water or def.is_slime or def.is_lava:
+		return false
+	return true
+
+
+func _apply_render_priority_chain(mat: Material, priority: int) -> void:
+	var cursor := mat
+	while cursor != null:
+		cursor.render_priority = priority
+		cursor = cursor.next_pass
+
+
 func _def_render_priority(def: ShaderDef) -> int:
+	if _def_is_textured_fog_hull(def):
+		return 126
 	if def.sort == SORT_ADDITIVE or def.sort_order >= 9.0:
 		return 9
 	if _def_polygon_offset_decal(def):
@@ -395,9 +581,17 @@ func build_material(shader_name: String, lightmap_id: int, lightmap_texture: Tex
 			wmat.resource_name = def.name
 			wmat.set_meta("tech3_shader", def.name)
 			wmat.set_shader_parameter("water_refract_distort", def.water_refract_distort)
+			wmat.set_shader_parameter("water_reflect_distort", def.water_reflect_distort)
 			wmat.set_shader_parameter("water_refract_rgb", def.water_refract_rgb)
-			if lightmap_texture:
-				wmat.set_shader_parameter("lightmap_texture", lightmap_texture)
+			wmat.set_shader_parameter("water_reflect_rgb", def.water_reflect_rgb)
+			wmat.set_shader_parameter("water_reflect_min", def.water_reflect_min)
+			wmat.set_shader_parameter("water_reflect_max", def.water_reflect_max)
+			wmat.set_shader_parameter("water_alpha", def.water_alpha)
+			wmat.set_shader_parameter("water_scroll", def.water_scroll)
+			wmat.set_shader_parameter("water_scroll_on", 1.0 if def.water_scroll_on else 0.0)
+			# Default ripple until a _norm companion replaces it in _bind_deluxe_maps.
+			wmat.set_shader_parameter("normal_texture", _water_ripple_normal())
+			wmat.set_shader_parameter("tech3_has_normal", 1.0)
 			# First non-lightmap stage supplies the base map and its scale/scroll.
 			for st in def.stages:
 				if st.is_lightmap or st.maps.is_empty():
@@ -405,6 +599,7 @@ func build_material(shader_name: String, lightmap_id: int, lightmap_texture: Tex
 				var tex := resolve_texture(st.maps[0])
 				if tex:
 					wmat.set_shader_parameter("albedo_texture", tex)
+					wmat.set_shader_parameter("tech3_has_albedo", 1.0)
 				var sc := Vector2.ONE
 				var scr := Vector2.ZERO
 				for m in st.tc_mods:
@@ -441,7 +636,9 @@ func build_material(shader_name: String, lightmap_id: int, lightmap_texture: Tex
 			var dup := cached.duplicate() as ShaderMaterial
 			_apply_textures(dup, def, lightmap_texture, [], true)
 			_bind_pass_deluxe(dup, deluxe_texture)
+			_bind_fog_brushes(dup)
 			return dup
+		_bind_fog_brushes(cached)
 		return cached
 
 	var passes := _order_passes_for_godot(def, _plan_passes(def))
@@ -457,11 +654,16 @@ func build_material(shader_name: String, lightmap_id: int, lightmap_texture: Tex
 	if def.billboard != 0:
 		# draw flares after world transparents (most of the time)
 		mat.render_priority = maxi(mat.render_priority, 12)
+	# next_pass is normally base+p, which would pass 127. Keep every
+	# fog-hull pass at 126 so the chain stays after FogPass.
+	if _def_is_textured_fog_hull(def):
+		_apply_render_priority_chain(mat, 126)
 	mat.set_meta("tech3_shader", def.name)
 
 	if save_converted:
 		_save_converted(def, mat.shader, mat)
 	_bind_pass_deluxe(mat, deluxe_texture)
+	_bind_fog_brushes(mat)
 
 	_material_cache[cache_key] = mat
 	return mat
@@ -477,6 +679,33 @@ func _pass_has_uniform(mat: ShaderMaterial, name: String) -> bool:
 	return false
 
 
+func set_fog_brushes(info: PackedVector4Array, nplanes: PackedFloat32Array, planes: PackedVector4Array, mins: PackedVector4Array, maxs: PackedVector4Array, count: int) -> void:
+	fog_brush_info = info
+	fog_brush_nplanes = nplanes
+	fog_brush_planes = planes
+	fog_brush_mins = mins
+	fog_brush_maxs = maxs
+	fog_brush_count = count
+
+
+func _bind_fog_brushes(mat: ShaderMaterial) -> void:
+	if mat == null or fog_brush_count <= 0:
+		return
+	var cursor: Material = mat
+	while cursor is ShaderMaterial:
+		var sm := cursor as ShaderMaterial
+		if _pass_has_uniform(sm, "t3_fog_count"):
+			sm.set_shader_parameter("t3_fog_info", fog_brush_info)
+			sm.set_shader_parameter("t3_fog_nplanes", fog_brush_nplanes)
+			sm.set_shader_parameter("t3_fog_planes", fog_brush_planes)
+			sm.set_shader_parameter("t3_fog_mins", fog_brush_mins)
+			sm.set_shader_parameter("t3_fog_maxs", fog_brush_maxs)
+			sm.set_shader_parameter("t3_fog_count", fog_brush_count)
+		if sm.next_pass == null:
+			break
+		cursor = sm.next_pass
+
+
 func _bind_pass_deluxe(mat: ShaderMaterial, deluxe_texture: Texture) -> void:
 	if !mat or deluxe_texture == null:
 		return
@@ -485,7 +714,7 @@ func _bind_pass_deluxe(mat: ShaderMaterial, deluxe_texture: Texture) -> void:
 		var sm := cursor as ShaderMaterial
 		if _pass_has_uniform(sm, "deluxemap_texture"):
 			sm.set_shader_parameter("deluxemap_texture", deluxe_texture)
-			sm.set_shader_parameter("tech3_deluxe", 1.0)
+			#sm.set_shader_parameter("tech3_deluxe", 1.0)
 		if sm.next_pass == null:
 			break
 		cursor = sm.next_pass
@@ -667,8 +896,11 @@ func _discover_shader_files() -> PackedStringArray:
 
 
 func _read_shaderlist(path: String) -> PackedStringArray:
+	return _shaderlist_entries_from_text(_read_text_file(path))
+
+
+func _shaderlist_entries_from_text(text: String) -> PackedStringArray:
 	var out: PackedStringArray = []
-	var text := _read_text_file(path)
 	if text == "":
 		return out
 	for raw_line in text.split("\n"):
@@ -826,7 +1058,7 @@ func _is_global_keyword(token: String) -> bool:
 		"q3map_notjunc", "q3map_nofog", "q3map_bouncescale", \
 		"q3map_nolightmap", "q3map_onlyvertexlighting", \
 		"q3map_lightmapbrightness", "q3map_material", "entitymergable", \
-		"q3map_flare", "q3map_lightimage", \
+		"q3map_flare", "q3map_flareshader", "q3map_lightimage", \
 		"nofog", "noglfog", "nonsolid", "trans", \
 		"clamptime", "notc", "material", "lightcolor", \
 		"q3map_lightrgb", "q3map_lightstyle", \
@@ -834,7 +1066,7 @@ func _is_global_keyword(token: String) -> bool:
 		"allowcompress", "nocompress", "distancecull", \
 		"implicitmap", "implicitblend", "implicitmask", \
 			"dpoffsetmapping", "dpglossintensitymod", "dpglossintensity", \
-			"dpglossexponentmod", "dp_reflect", "dpreflectcube", "dp_water", "dp_refract":
+			"dpglossexponentmod", "dp_reflect", "dpreflectcube", "dp_water", "dpwaterscroll", "dp_refract":
 			return true
 		_:
 			return false
@@ -854,7 +1086,7 @@ func _global_arg_count(key: String) -> int:
 		"q3map_surfacelight", "q3map_lightimage", "q3map_lightsubdivide", \
 		"q3map_backshader", "q3map_lightmapsamplesize", "q3map_shadeangle", \
 		"q3map_material", "material", "q3map_bouncescale", "q3map_lightmapbrightness", \
-		"q3map_flare", "clamptime", "q3map_lightstyle", "light", \
+		"q3map_flare", "q3map_flareshader", "clamptime", "q3map_lightstyle", "light", \
 		"implicitmap", "implicitblend", "implicitmask":
 			return 1
 		"distancecull":
@@ -988,13 +1220,27 @@ func _apply_global(def: ShaderDef, key: String, args: PackedStringArray) -> void
 			if args.size() > 0:
 				def.reflect_cube = args[0]
 		"dp_water":
-			# args 0/1 (reflect min/max) and 10 (alpha) are DP fresnel
-			# bounds. The emitted reflect uses distort + rgb only.
+			# dpwater reflectmin reflectmax refractdistort reflectdistort
+			# refractRGB reflectRGB alpha
 			def.water_on = true
+			def.water_reflect_min = _to_float(args[0]) if args.size() > 0 else 0.0
+			def.water_reflect_max = _to_float(args[1]) if args.size() > 1 else 1.0
 			def.water_refract_distort = _to_float(args[2]) if args.size() > 2 else 1.0
 			def.water_reflect_distort = _to_float(args[3]) if args.size() > 3 else 1.0
 			def.water_refract_rgb = Vector3(_to_float(args[4]) if args.size() > 4 else 1.0, _to_float(args[5]) if args.size() > 5 else 1.0, _to_float(args[6]) if args.size() > 6 else 1.0)
 			def.water_reflect_rgb = Vector3(_to_float(args[7]) if args.size() > 7 else 1.0, _to_float(args[8]) if args.size() > 8 else 1.0, _to_float(args[9]) if args.size() > 9 else 1.0)
+			def.water_alpha = _to_float(args[10]) if args.size() > 10 else 1.0
+		"dpwaterscroll":
+			# DarkPlaces stores 1/scale and 1/speed, then enables dual-scroll
+			# when both are nonzero.
+			if args.size() >= 2:
+				var scale := _to_float(args[0])
+				var speed := _to_float(args[1])
+				def.water_scroll = Vector2(
+					1.0 / scale if absf(scale) > 0.000001 else 0.0,
+					1.0 / speed if absf(speed) > 0.000001 else 0.0
+				)
+				def.water_scroll_on = def.water_scroll.x != 0.0 and def.water_scroll.y != 0.0
 		"dp_refract":
 			def.refract_on = true
 			def.refract_rgb = Vector3(_to_float(args[0]) if args.size() > 0 else 1.0, _to_float(args[1]) if args.size() > 1 else 1.0, _to_float(args[2]) if args.size() > 2 else 1.0)
@@ -1009,6 +1255,20 @@ func _apply_global(def: ShaderDef, key: String, args: PackedStringArray) -> void
 				def.billboard = 2
 			elif kind == "projectionshadow":
 				pass
+			elif kind.begins_with("text"):
+				# deformVertexes text0..text7. Q3 uses the digit after "text"
+				# and treats anything outside 0..7, including a bare "text", as slot 0.
+				var slot := 0
+				if kind.length() > 4 and kind.substr(4, 1).is_valid_int():
+					slot = int(kind.substr(4, 1))
+					if slot < 0 or slot > 7:
+						slot = 0
+				def.deform_vertexes.append({
+					"kind": "text",
+					"slot": slot,
+					"wave": WAVE_SIN,
+					"values": PackedFloat32Array(),
+				})
 			else:
 				var vals := PackedFloat32Array()
 				var rest := 1
@@ -1100,6 +1360,13 @@ func _apply_global(def: ShaderDef, key: String, args: PackedStringArray) -> void
 		"q3map_lightimage":
 			if args.size() > 0:
 				def.tech3_lightimage = _strip_ext(args[0])
+		"q3map_flare", "q3map_flareshader":
+			if args.size() > 0:
+				def.q3map_flare = args[0]
+		"light":
+			# Old q3map flare flag. Compiler emits the default flareShader.
+			if def.q3map_flare == "":
+				def.q3map_flare = "flareShader"
 		"q3map_sun", "q3map_sunext", "sun":
 			def.sun_params = PackedFloat32Array()
 			for a in args:
@@ -1162,10 +1429,11 @@ func _apply_stage(stage: StageDef, key: String, args: PackedStringArray) -> void
 		"oneshotanimmap":
 			_stage_set_anim(stage, args, false, true)
 		"videomap":
-			# TODO: Video player stage. Treat as a still map until a video path exists.
+			# CIN_PlayCinematic(path, CIN_loop|CIN_silent|CIN_shader) into a
+			# clamped scratch image. Not a still clampMap of the .roq path.
 			if args.is_empty():
 				return
-			_stage_add_map(stage, args[0], true)
+			_stage_set_video(stage, args[0])
 		"blendfunc":
 			var cleaned: PackedStringArray = []
 			for a in args:
@@ -1331,13 +1599,30 @@ func _stage_has_bundle(stage: StageDef) -> bool:
 func _stage_set_anim(stage: StageDef, args: PackedStringArray, clamp_uv: bool, oneshot: bool) -> void:
 	if args.size() < 2:
 		return
+	# Q3/DP: map then animmap in one stage is legal. animmap replaces the
+	# still bundle, including $lightmap / $whiteimage classification.
 	stage.source = SRC_ANIMMAP
 	stage.anim_fps = _to_float(args[0])
 	stage.clamp_uv = clamp_uv
 	stage.anim_oneshot = oneshot
+	stage.is_lightmap = false
+	stage.is_whiteimage = false
+	stage.is_blackimage = false
 	stage.maps = PackedStringArray()
 	for k in range(1, args.size()):
 		stage.maps.append(_strip_ext(args[k]))
+
+
+func _stage_set_video(stage: StageDef, raw: String) -> void:
+	# videoMap replaces the bundle. The path is the cinematic name, not a texture.
+	stage.source = SRC_VIDEO
+	stage.clamp_uv = true
+	stage.is_lightmap = false
+	stage.is_whiteimage = false
+	stage.is_blackimage = false
+	stage.maps = PackedStringArray([raw.strip_edges()])
+	stage.extra_maps = PackedStringArray()
+	stage.extra_clamp = PackedInt32Array()
 
 
 func _stage_add_map(stage: StageDef, raw: String, clamp_uv: bool) -> void:
@@ -1467,6 +1752,7 @@ func _register(def: ShaderDef) -> void:
 				if def.cull == CULL_BACK:
 					def.cull = CULL_DISABLED
 		def.stages.append(st)
+	_harvest_portal_range(def)
 	var key := _norm_name(def.name)
 	if def.is_fog and def.stages.is_empty():
 		fog_shaders[key] = def
@@ -1474,6 +1760,22 @@ func _register(def: ShaderDef) -> void:
 		shaders[key] = def
 		if def.is_fog:
 			fog_shaders[key] = def
+
+
+func _harvest_portal_range(def: ShaderDef) -> void:
+	if def.portal_range > 0.0:
+		return
+	for st in def.stages:
+		if st.alpha_gen.is_empty():
+			continue
+		if st.alpha_gen[0] != "PORTAL":
+			continue
+		if st.alpha_gen.size() > 1 and _is_number(st.alpha_gen[1]):
+			def.portal_range = maxf(_to_float(st.alpha_gen[1]), 0.0)
+		else:
+			# Q3 ParseStage: missing alphaGen portal range defaults to 256.
+			def.portal_range = 256.0
+		return
 
 
 func _lookup(shader_name: String) -> ShaderDef:
@@ -1711,8 +2013,77 @@ func _plan_passes(def: ShaderDef) -> Array:
 	return passes
 
 
+func _stage_q3_writes_depth(st: StageDef) -> bool:
+	# Q3 depth mask: default on, blendFunc clears it, depthWrite forces it,
+	# GL_ONE GL_ZERO is put back to GLS_DEFAULT. Alpha test still counts as
+	# the hole mask for a later equal stage in the same pass. A filter
+	# $lightmap does not write. depthFunc disable does not write unless
+	# depthWrite is set.
+	if st.depth_write:
+		return true
+	if st.depth_func == DEPTH_DISABLE:
+		return false
+	if st.alpha_func != ALPHA_NONE:
+		return true
+	if st.blend.is_empty():
+		return true
+	if st.blend.size() >= 2 and st.blend[0] == "GL_ONE" and st.blend[1] == "GL_ZERO":
+		return true
+	return false
+
+
 func _stage_writes_depth(st: StageDef) -> bool:
-	return st.alpha_func != ALPHA_NONE or st.depth_write
+	return _stage_q3_writes_depth(st)
+
+
+func _stage_needs_scene_equal(def: ShaderDef, stage_indices: Array, idx: int) -> bool:
+	# depthFunc equal compares against depth already in the buffer. An
+	# earlier writer in this same pass is not in that texture yet (or it
+	# already covers the triangle), so the equal test is not a scene test.
+	var st: StageDef = def.stages[idx]
+	if st.depth_func != DEPTH_EQUAL:
+		return false
+	for j in stage_indices:
+		if int(j) == idx:
+			break
+		if _stage_q3_writes_depth(def.stages[j]):
+			return false
+	return true
+
+
+func _pass_needs_scene_depth(def: ShaderDef, stage_indices: Array) -> bool:
+	for j in stage_indices:
+		if _stage_needs_scene_equal(def, stage_indices, int(j)):
+			return true
+	return false
+
+
+func _pass_scene_equal_discard(def: ShaderDef, stage_indices: Array) -> bool:
+	# Every drawn stage is depthFunc equal with no earlier writer, so one
+	# discard matches GL_EQUAL. A lequal stage in the same pass must stay.
+	var any := false
+	for j in stage_indices:
+		if _stage_needs_scene_equal(def, stage_indices, int(j)):
+			any = true
+		elif def.stages[j].depth_func != DEPTH_EQUAL:
+			return false
+	return any
+
+
+func _def_text_slot(def: ShaderDef) -> int:
+	var slot := -1
+	for d0 in def.deform_vertexes:
+		if String(d0.get("kind", "")) == "text":
+			slot = int(d0.get("slot", 0))
+	return slot
+
+
+func _identity_light() -> float:
+	return 1.0 / float(1 << clampi(_overbright_bits, 0, 8))
+
+
+func _overbright_scale() -> float:
+	return float(1 << clampi(_overbright_bits, 0, 8))
 
 
 func _pass_has_cutout(def: ShaderDef, indices: Array) -> bool:
@@ -1738,6 +2109,11 @@ func _plan_must_split(def: ShaderDef, current: Array, idx: int, wrote_depth: boo
 	if op == "ADD" and _pass_starts_translucent(def, current):
 		return true
 	if op == "ADD" and _pass_starts_fb_modulate(def, current):
+		# $lightmap then blendFunc filter is light() * diffuse, not a
+		# framebuffer multiply. A later add is fullbright on that product
+		# (gothic_light). One pass matches a blend_add next_pass.
+		if _pass_first_opcode(def, current) == "FILTER" and _pass_has_lighting_lightmap(def, current):
+			return false
 		return true
 	if _pass_first_opcode(def, current) == "ADD" and op != "ADD":
 		if _stage_is_lighting_lightmap(st) and _stage_is_modulate(st):
@@ -1779,6 +2155,13 @@ func _pass_first_opcode(def: ShaderDef, current: Array) -> String:
 
 func _pass_starts_fb_modulate(def: ShaderDef, current: Array) -> bool:
 	return _pass_first_opcode(def, current) in ["FILTER", "BOOST", "DETAIL", "INVFIL"]
+
+
+func _pass_has_lighting_lightmap(def: ShaderDef, current: Array) -> bool:
+	for j in current:
+		if _stage_is_lighting_lightmap(def.stages[j]):
+			return true
+	return false
 
 
 func _pass_starts_translucent(def: ShaderDef, current: Array) -> bool:
@@ -1895,7 +2278,7 @@ func _alpha_func_pass_expr(st: StageDef, idx: int) -> String:
 		ALPHA_GE128:
 			return "stage_%d.a >= 0.5" % idx
 		ALPHA_GE192:
-			return "stage_%d.a >= 0.753" % idx
+			return "stage_%d.a >= %s" % [idx, _ff(192.0 / 255.0)]
 		_:
 			return "true"
 
@@ -1953,6 +2336,8 @@ func _pass_needs_wave(def: ShaderDef, stage_indices: Array) -> bool:
 
 func _pass_needs_noise_lookup(def: ShaderDef, stage_indices: Array) -> bool:
 	for d0 in def.deform_vertexes:
+		if String(d0.get("kind", "")) == "normal":
+			return true
 		if String(d0.get("kind", "")) in ["wave", "move"] and int(d0.get("wave", WAVE_SIN)) == WAVE_NOISE:
 			return true
 	for idx in stage_indices:
@@ -1992,7 +2377,14 @@ func _pass_needs_tech3_time(def: ShaderDef, stage_indices: Array) -> bool:
 	if _pass_needs_wave(def, stage_indices) or _pass_needs_noise_lookup(def, stage_indices):
 		return true
 	for d0 in def.deform_vertexes:
-		if String(d0.get("kind", "")) in ["bulge", "normal", "autosprite", "move", "wave"]:
+		var dkind := String(d0.get("kind", ""))
+		if dkind == "bulge":
+			# Raven's zero width and speed is a constant normal push.
+			var bvals: PackedFloat32Array = d0.get("values", PackedFloat32Array())
+			if bvals.size() >= 3 and bvals[0] == 0.0 and bvals[2] == 0.0:
+				continue
+			return true
+		if dkind in ["normal", "autosprite", "move", "wave"]:
 			return true
 	for idx in stage_indices:
 		var st: StageDef = def.stages[idx]
@@ -2027,6 +2419,7 @@ func _analyze_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pas
 		"fold_add": false,
 		"depth_write": false,
 		"vertex_lit": false,
+		"entity_diffuse": false,
 	}
 	for idx in stage_indices:
 		var st: StageDef = def.stages[idx]
@@ -2121,14 +2514,17 @@ func _analyze_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pas
 	if def.sort_order >= 9.0 and not p.cutout:
 		p.depth_write = false
 
-	if not use_lm:
-		for idx_v in stage_indices:
-			var st_v: StageDef = def.stages[idx_v]
-			if st_v.rgb_gen.size() > 0 and st_v.rgb_gen[0] in [
-				"VERTEX", "EXACTVERTEX", "LIGHTINGDIFFUSE", "LIGHTINGDIFFUSEENTITY"
-			]:
-				p.vertex_lit = true
-				break
+	for idx_v in stage_indices:
+		var st_v: StageDef = def.stages[idx_v]
+		if st_v.rgb_gen.size() == 0:
+			continue
+		var rgb_v: String = st_v.rgb_gen[0]
+		# lightingDiffuse is the lightgrid term in the fragment, not COLOR.
+		# light() must not multiply that color a second time.
+		if rgb_v == "LIGHTINGDIFFUSE" or rgb_v == "LIGHTINGDIFFUSEENTITY":
+			p.entity_diffuse = true
+		elif not use_lm and rgb_v in ["VERTEX", "EXACTVERTEX"]:
+			p.vertex_lit = true
 	# A $lightmap stage with no page is whiteimage, not vertex light.
 	if (p.has_lm and use_lm) or def.only_vertex_light:
 			p.vertex_lit = true
@@ -2146,7 +2542,11 @@ func _analyze_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pas
 		p.unshaded = true
 	if p.vertex_lit and not def.nodlight and not def.is_sky and not p.translucent:
 		p.unshaded = false
-	if def.nolightmap and not p.vertex_lit:
+	# q3map_nolightmap drops the atlas. lightingDiffuse still wants light()
+	# so dynamic lights add on top of the lightgrid term. nodlight does not.
+	if p.entity_diffuse and not def.nodlight and not def.is_sky and not p.translucent:
+		p.unshaded = false
+	if def.nolightmap and not p.vertex_lit and not p.entity_diffuse:
 		p.unshaded = true
 	if def.is_sky or def.nodlight:
 		p.unshaded = true
@@ -2194,6 +2594,10 @@ func _emit_pass_render_modes(def: ShaderDef, stage_indices: Array, p: Dictionary
 		modes.append("specular_disabled")
 	if p.unshaded:
 		modes.append("unshaded")
+	# Entity diffuse already includes the lightgrid ambient. Godot's
+	# environment ambient would add a second ambient term.
+	if p.entity_diffuse and not p.unshaded:
+		modes.append("ambient_light_disabled")
 	var alpha_cover := false
 	for st_f in def.stages:
 		if _stage_opcode(st_f) == "BLEND":
@@ -2210,11 +2614,14 @@ func _emit_pass_render_modes(def: ShaderDef, stage_indices: Array, p: Dictionary
 
 
 func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: bool) -> String:
-	# Lower one planned pass: opcodes to Godot. Missing engine features
-	# (depth_func_equal, 8-bit dest blend, a glow buffer) are lowerings
-	# of those opcodes, not per-shader exceptions.
+	# Lower one planned pass: opcodes to Godot. depthFunc equal with no
+	# earlier depth writer compares the scene depth texture. A glow
+	# buffer is still EMISSION.
 	_assign_style_stage_indices(def)
 	var p := _analyze_pass(def, stage_indices, use_lm, first_pass)
+	var need_scene_depth := _pass_needs_scene_depth(def, stage_indices)
+	var scene_equal_discard := _pass_scene_equal_discard(def, stage_indices)
+	var text_slot := _def_text_slot(def)
 	var first_color: StageDef = p.first_color
 	var has_lightmap_stage: bool = p.has_lm
 	var needs_env: bool = p.needs_env
@@ -2244,6 +2651,8 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 	var fold_add: bool = p.fold_add
 	var depth_write: bool = p.depth_write
 	var vertex_lit: bool = p.vertex_lit
+	var entity_diffuse: bool = p.entity_diffuse
+	var fog_on := _pass_wants_fog_adjust(def, stage_indices)
 	var modes := _emit_pass_render_modes(def, stage_indices, p)
 	var need_time := _pass_needs_tech3_time(def, stage_indices)
 	var need_wave := _pass_needs_wave(def, stage_indices)
@@ -2264,19 +2673,43 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 		code += "render_mode blend_mix%s;\n" % tail
 	else:
 		code += "render_mode %s;\n" % ", ".join(modes)
+	if def.is_sky:
+		need_time = true
 	if need_time:
 		code += "#define TECH3_TIME\n"
+	if def.is_sky:
+		code += "#define TECH3_SKY_ROTATE\n"
 	if need_wave:
 		code += "#define TECH3_WAVE\n"
 	if need_noise:
 		code += "#define NOISE_LOOKUP\n"
+	if entity_diffuse:
+		code += "#define TECH3_ENTITY_LIGHT\n"
 	code += "#include \"res://addons/tech3bsp/shaders/options.gdshaderinc\"\n\n"
+	if _pass_needs_entity_rgba(def, stage_indices):
+		code += "instance uniform vec4 tech3_entity_rgba = vec4(1.0);\n"
+	if fog_on:
+		code += _emit_surf_fog_glsl()
 	if (p.first_op == "BOOST" and p.multiplicative) or def.reflect_rgba.w > 0.0 or def.refract_on:
 		code += "uniform sampler2D t3_fb : hint_screen_texture, filter_linear, repeat_disable;\n"
+	if need_scene_depth:
+		code += "uniform sampler2D t3_depth : hint_depth_texture, filter_nearest, repeat_disable;\n"
 	if needs_env or companion_needs_env:
 		code += _emit_env_uv_helper()
 	if def.billboard == 2:
 		code += "instance uniform vec3 sprite_axis = vec3(0.0, 1.0, 0.0);\n"
+	if text_slot >= 0:
+		# DeformText reads refdef.text[slot]. The game copies that string
+		# into these uniforms: one quad is tech3_text_index of tech3_text_len.
+		code += "instance uniform int tech3_text_slot = %d;\n" % text_slot
+		code += "instance uniform int tech3_text_len = 0;\n"
+		code += "instance uniform int tech3_text_index = 0;\n"
+		code += "instance uniform int tech3_glyph = 32;\n"
+		code += "instance uniform float tech3_text_half_height = 0.0;\n"
+		code += "vec2 tech3_text_uv(vec2 uv) {\n"
+		code += "int ch = tech3_glyph & 255;\n"
+		code += "return vec2(float(ch & 15), float(ch >> 4)) * 0.0625 + clamp(uv, vec2(0.0), vec2(1.0)) * 0.0625;\n"
+		code += "}\n"
 	if _sky_farbox(def) != "":
 		code += "uniform samplerCube sky_cubemap : source_color, filter_linear;\n"
 
@@ -2302,7 +2735,7 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 	# only when this shader has the keyword or the importer found the file.
 	if want_deluxe_samplers:
 		code += "uniform sampler2D deluxemap_texture : hint_default_white, filter_linear, repeat_disable;\n"
-		code += "uniform float tech3_deluxe = 0.0;\n"
+		#code += "uniform float tech3_deluxe = 0.0;\n"
 	# Model-space deluxe and offset mapping both read the tangent frame.
 	if want_deluxe_samplers or want_eye:
 		code += "varying vec3 v_tangent;\n"
@@ -2323,7 +2756,17 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 			code += "uniform float tech3_gloss_intensity = 1.0;\n"
 			code += "uniform float tech3_gloss_exponent = 1.0;\n"
 		if want_glow:
-			code += "uniform sampler2D glow_texture : hint_default_black, %s, repeat_enable;\n" % tex_filter
+			var glow_anim_st := _companion_animmap_glow_stage(def)
+			var glow_anim_idx := def.stages.find(glow_anim_st) if glow_anim_st != null else -1
+			if glow_anim_idx >= 0 and stage_indices.has(glow_anim_idx):
+				# DarkPlaces loads a skinframe per animmap name, including
+				# that frame's _glow. Cycle those maps with the color frames.
+				for f in glow_anim_st.maps.size():
+					if _frame_glow_logical(str(glow_anim_st.maps[f])) == "":
+						continue
+					code += "uniform sampler2D glow_texture_frame_%d : hint_default_black, %s, repeat_enable;\n" % [f, tex_filter]
+			else:
+				code += "uniform sampler2D glow_texture : hint_default_black, %s, repeat_enable;\n" % tex_filter
 			code += "uniform float tech3_has_glow = 0.0;\n"
 		if want_reflect:
 			code += "uniform samplerCube reflect_cube : source_color, filter_linear_mipmap;\n"
@@ -2335,7 +2778,8 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 	if want_comp_uv:
 		code += "varying vec2 t3_comp_uv;\n"
 	var need_style_table := (use_lm and not unshaded) or has_style_stage or (use_lm and has_lightmap_stage)
-	if need_style_table:
+	# TECH3_ENTITY_LIGHT already declares this sampler and tech3_style_rgb.
+	if need_style_table and not entity_diffuse:
 		code += "global uniform sampler2D tech3_style_weights : hint_default_white, filter_nearest, repeat_disable;\n"
 	var need_lm_varyings := use_lm and (not unshaded or has_lightmap_stage)
 	if need_lm_varyings:
@@ -2353,6 +2797,12 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 	for idx in uniform_indices:
 		var st: StageDef = def.stages[idx]
 		if st.is_lightmap or st.is_whiteimage or st.is_blackimage or st.is_farbox:
+			continue
+		if st.source == SRC_VIDEO:
+			var vname := "tex_stage_%d_video" % idx
+			if not declared.has(vname):
+				code += "uniform sampler2D %s : hint_default_black, filter_linear, repeat_disable;\n" % vname
+				declared[vname] = true
 			continue
 		if st.maps.size() > 0 and _named_color_glsl(st.maps[0]) != "" and not has_texture(st.maps[0]):
 			continue
@@ -2410,15 +2860,17 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 		code += "uv -= pivot;\n	uv = vec2(uv.x * c - uv.y * s, uv.x * s + uv.y * c);\n"
 		code += "return uv + pivot;\n}\n"
 
-	if need_style_table:
+	if need_style_table and not entity_diffuse:
 		code += _emit_style_weight_helper()
 
 	# Vertex
 	code += "varying vec3 v_geom_n;\n"
+	if entity_diffuse:
+		code += "varying vec3 t3_ent_diff;\n"
 	code += "\nvoid vertex() {\n"
 	code += "v_geom_n = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);\n"
 	if need_time and def.clamp_time > 0.0 and (_pass_vertex_uses_time(def, stage_indices) or (want_comp_uv and _companion_needs_time(def))):
-		code += "float t3t = mod(tech3_time, %s);\n" % _ff(def.clamp_time)
+		code += "float t3t = min(tech3_time, %s);\n" % _ff(def.clamp_time)
 	if need_lm_varyings:
 		code += "lm_uv_a = CUSTOM1;\n"
 		code += "lm_uv_b = CUSTOM2;\n"
@@ -2486,15 +2938,23 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 		var wave: int = int(d.get("wave", WAVE_SIN))
 		if kind == "wave" and vals.size() >= 5:
 			# values: div, base, amp, phase, freq  (func stored separately)
-			# phase is (qx+qy+qz)/div in *unscaled* units
+			# Q3 adds (qx+qy+qz)/div to the phase only when frequency != 0.
+			# Godot world is (-qx, qz, qy) / unit_scale, so the sum is
+			# (-x + y + z) * unit_scale / div.
 			var div := vals[0]
-			var inv_div := (_unit_scale / div) if div > 0.0 else 0.01
+			var freq := vals[4]
 			code += "{\n"
-			code += "vec3 wp_%d = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n" % di
-			code += "float off_%d = (wp_%d.x + wp_%d.y + wp_%d.z) * %s;\n" % [di, di, di, di, _ff(inv_div)]
-			code += "float w_%d = tech3_wave(%d, %s, %s, %s, %s + off_%d, %s);\n" % [
-				di, wave, _clk(def), _ff(vals[1] * scale), _ff(vals[2] * scale), _ff(vals[3]), di, _ff(vals[4])
-			]
+			if freq == 0.0:
+				code += "float w_%d = tech3_wave(%d, %s, %s, %s, %s, %s);\n" % [
+					di, wave, _clk(def), _ff(vals[1] * scale), _ff(vals[2] * scale), _ff(vals[3]), _ff(freq)
+				]
+			else:
+				var inv_div := (_unit_scale / div) if div > 0.0 else 0.01
+				code += "vec3 wp_%d = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n" % di
+				code += "float off_%d = (-wp_%d.x + wp_%d.y + wp_%d.z) * %s;\n" % [di, di, di, di, _ff(inv_div)]
+				code += "float w_%d = tech3_wave(%d, %s, %s, %s, %s + off_%d, %s);\n" % [
+					di, wave, _clk(def), _ff(vals[1] * scale), _ff(vals[2] * scale), _ff(vals[3]), di, _ff(freq)
+				]
 			code += "VERTEX += NORMAL * w_%d;\n" % di
 			code += "}\n"
 		elif kind == "move" and vals.size() >= 7:
@@ -2507,11 +2967,53 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 				_ff(mx), _ff(my), _ff(mz), wave, _clk(def), _ff(vals[3]), _ff(vals[4]), _ff(vals[5]), _ff(vals[6])
 			]
 		elif kind == "bulge" and vals.size() >= 3:
-			code += "VERTEX += NORMAL * sin(UV.x * %s + %s * %s) * %s;\n" % [
-				_ff(vals[0]), _clk(def), _ff(vals[2]), _ff(vals[1] * scale)
-			]
+			# Raven: width 0 and speed 0 push along the normal by height.
+			# Any other pair keeps the sine, which already matches.
+			if vals[0] == 0.0 and vals[2] == 0.0:
+				code += "VERTEX += NORMAL * %s;\n" % _ff(vals[1] * scale)
+			else:
+				code += "VERTEX += NORMAL * sin(UV.x * %s + %s * %s) * %s;\n" % [
+					_ff(vals[0]), _clk(def), _ff(vals[2]), _ff(vals[1] * scale)
+				]
 		elif kind == "normal" and vals.size() >= 2:
-			code += "VERTEX += NORMAL * sin(%s * %s) * %s;\n" % [_clk(def), _ff(vals[1]), _ff(vals[0] * scale)]
+			# Q3 deformVertexes normal wiggles the normal with 3 noise
+			# samples (env-map shimmer). It does not move the vertex.
+			# Amplitude is added to the unit normal, so it is not scaled
+			# into Godot units. Axes match tech3_to_gd: (-x, z, y).
+			var us := maxf(_unit_scale, 0.0001)
+			code += "{\n"
+			code += "vec3 nwp_%d = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n" % di
+			code += "vec3 nq_%d = vec3(-nwp_%d.x, nwp_%d.z, nwp_%d.y) * %s;\n" % [di, di, di, di, _ff(us)]
+			code += "vec3 nn_%d = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);\n" % di
+			code += "vec3 nqn_%d = vec3(-nn_%d.x, nn_%d.z, nn_%d.y);\n" % [di, di, di, di]
+			code += "float nt_%d = %s * %s;\n" % [di, _clk(def), _ff(vals[1])]
+			code += "float ns_%d = 0.98;\n" % di
+			code += "nqn_%d.x += %s * tech3_noise_get4f(nq_%d.x * ns_%d, nq_%d.y * ns_%d, nq_%d.z * ns_%d, nt_%d);\n" % [
+				di, _ff(vals[0]), di, di, di, di, di, di, di
+			]
+			code += "nqn_%d.y += %s * tech3_noise_get4f(100.0 + nq_%d.x * ns_%d, nq_%d.y * ns_%d, nq_%d.z * ns_%d, nt_%d);\n" % [
+				di, _ff(vals[0]), di, di, di, di, di, di, di
+			]
+			code += "nqn_%d.z += %s * tech3_noise_get4f(200.0 + nq_%d.x * ns_%d, nq_%d.y * ns_%d, nq_%d.z * ns_%d, nt_%d);\n" % [
+				di, _ff(vals[0]), di, di, di, di, di, di, di
+			]
+			code += "nqn_%d = normalize(nqn_%d);\n" % [di, di]
+			code += "nn_%d = vec3(-nqn_%d.x, nqn_%d.z, nqn_%d.y);\n" % [di, di, di, di]
+			code += "NORMAL = normalize(inverse(mat3(MODEL_MATRIX)) * nn_%d);\n" % di
+			code += "}\n"
+		elif kind == "text":
+			# DeformText: width = normalize(cross(normal, (0,0,-1))) * halfHeight * -0.75.
+			# Quake -Z is Godot -Y. Character i sits at (len-1-2*i) widths from the center.
+			# A space or an empty refdef string emits no quad (fragment discards).
+			code += "{\n"
+			code += "vec3 tdown_%d = vec3(0.0, -1.0, 0.0);\n" % di
+			code += "vec3 tw_%d = cross(normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz), tdown_%d);\n" % [di, di]
+			code += "float twl_%d = length(tw_%d);\n" % [di, di]
+			code += "tw_%d = twl_%d > 0.0001 ? tw_%d / twl_%d : vec3(1.0, 0.0, 0.0);\n" % [di, di, di, di]
+			code += "float tstep_%d = float(tech3_text_len - 1 - 2 * tech3_text_index);\n" % di
+			code += "vec3 toff_%d = tw_%d * (tech3_text_half_height * -0.75) * tstep_%d;\n" % [di, di, di]
+			code += "VERTEX += inverse(mat3(MODEL_MATRIX)) * toff_%d;\n" % di
+			code += "}\n"
 
 	if vs_uv_indices.size() > 0:
 		var need_wp := false
@@ -2520,18 +3022,16 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 			var st_uv: StageDef = def.stages[idx_uv2]
 			if st_uv.tc_gen == "environment":
 				need_env_vs = true
-			if st_uv.tc_gen == "vector":
-				need_wp = true
 			for m_uv in st_uv.tc_mods:
 				if int(m_uv["type"]) == TCMOD_TURB:
 					need_wp = true
-		if need_wp or need_env_vs:
+		if need_wp:
 			code += "vec3 world_p = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n"
 		if need_env_vs:
 			code += "#if TECH3_ENV_PER_PIXEL\n"
 			code += "#else\n"
-			code += "vec3 world_n = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);\n"
-			code += "vec2 env_uv = tech3_env_uv(world_p, world_n, INV_VIEW_MATRIX[3].xyz);\n"
+			code += "vec3 env_cam = (inverse(MODEL_MATRIX) * vec4(INV_VIEW_MATRIX[3].xyz, 1.0)).xyz;\n"
+			code += "vec2 env_uv = tech3_env_uv(VERTEX, NORMAL, env_cam);\n"
 			code += "#endif\n"
 		for idx_uv3 in vs_uv_indices:
 			var st_uv3: StageDef = def.stages[idx_uv3]
@@ -2565,19 +3065,28 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 			# Companion maps (_norm/_glow/etc.) follow the color stage UV.
 			# env_uv is only declared above for stages in vs_uv_indices
 			# declare it here when the companion stage itself is environment.
-			code += "vec3 world_p = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n"
-			code += "vec3 world_n = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);\n"
-			code += "vec2 env_uv = tech3_env_uv(world_p, world_n, INV_VIEW_MATRIX[3].xyz);\n"
+			if _companion_has_turb(def):
+				code += "vec3 world_p = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n"
+			code += "vec3 env_cam = (inverse(MODEL_MATRIX) * vec4(INV_VIEW_MATRIX[3].xyz, 1.0)).xyz;\n"
+			code += "vec2 env_uv = tech3_env_uv(VERTEX, NORMAL, env_cam);\n"
 		elif _companion_has_turb(def):
 			code += "vec3 world_p = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;\n"
 		code += _emit_companion_uv(def).replace("vec2 t3_comp_uv", "t3_comp_uv")
 		code += "}\n"
+
+	if entity_diffuse:
+		code += "t3_ent_diff = tech3_grid_diffuse(MODEL_MATRIX[3].xyz, normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz));\n"
 
 	code += "}\n\n"
 	code = code.replace("void vertex() {\n}\n\n", "")
 
 # Fragment
 	code += "void fragment() {\n"
+	if scene_equal_discard:
+		# Q3 depthFunc equal against the scene. This pass did not write that depth.
+		code += "if (abs(texture(t3_depth, SCREEN_UV).r - FRAGCOORD.z) > 0.000010) { discard; }\n"
+	if text_slot >= 0:
+		code += "if (tech3_text_len <= 0 || (tech3_glyph & 255) == 32) { discard; }\n"
 	if def.offset_mode > 0 or want_height:
 		code += "vec2 t3_off = vec2(0.0);\n"
 	if def.offset_mode > 0:
@@ -2611,14 +3120,16 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 		code += "SPECULAR = clamp(t3_gloss, 0.0, 1.0);\n"
 		code += "ROUGHNESS = clamp((1.0 - SPECULAR) / max(tech3_gloss_exponent, 1.0), 0.04, 1.0);\n"
 	if need_time and def.clamp_time > 0.0:
-		code += "float t3t = mod(tech3_time, %s);\n" % _ff(def.clamp_time)
+		code += "float t3t = min(tech3_time, %s);\n" % _ff(def.clamp_time)
+	if fog_on:
+		code += "float t3_fog_keep = 1.0 - tech3_surf_fog(INV_VIEW_MATRIX[3].xyz, (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz);\n"
 	code += "vec4 accum = vec4(0.0, 0.0, 0.0, 1.0);\n"
 	code += "vec4 black = vec4(0.0);\n"
 	code += "vec4 white = vec4(1.0);\n"
 
 	if def.is_sky:
 		code += "vec3 sky_world = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;\n"
-		code += "vec3 sky_dir = normalize(sky_world - INV_VIEW_MATRIX[3].xyz);\n"
+		code += "vec3 sky_dir = tech3_rotate_sky_dir(normalize(sky_world - INV_VIEW_MATRIX[3].xyz));\n"
 		var need_sky_uv := false
 		for idx_sk in stage_indices:
 			var st_sk: StageDef = def.stages[idx_sk]
@@ -2634,9 +3145,12 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 
 	if needs_env:
 		code += "#if TECH3_ENV_PER_PIXEL\n"
-		code += "vec3 world_n = normalize((INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz);\n"
-		code += "vec3 world_p_env = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;\n"
-		code += "vec2 env_uv = tech3_env_uv(world_p_env, world_n, INV_VIEW_MATRIX[3].xyz);\n"
+		code += "vec3 env_pw = (INV_VIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;\n"
+		code += "vec3 env_nw = (INV_VIEW_MATRIX * vec4(NORMAL, 0.0)).xyz;\n"
+		code += "vec3 env_pm = (inverse(MODEL_MATRIX) * vec4(env_pw, 1.0)).xyz;\n"
+		code += "vec3 env_nm = (inverse(MODEL_MATRIX) * vec4(env_nw, 0.0)).xyz;\n"
+		code += "vec3 env_cam = (inverse(MODEL_MATRIX) * vec4(INV_VIEW_MATRIX[3].xyz, 1.0)).xyz;\n"
+		code += "vec2 env_uv = tech3_env_uv(env_pm, env_nm, env_cam);\n"
 		code += "#endif\n"
 
 	var frag_needs_world_pos := false
@@ -2644,8 +3158,6 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 		var st_wp: StageDef = def.stages[idx_wp]
 		if _stage_uses_interpolated_uv(st_wp) and st_wp.tc_gen != "environment":
 			continue
-		if st_wp.tc_gen == "vector":
-			frag_needs_world_pos = true
 		for m_wp in st_wp.tc_mods:
 			if int(m_wp["type"]) == TCMOD_TURB:
 				frag_needs_world_pos = true
@@ -2692,6 +3204,9 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 		var st: StageDef = def.stages[idx]
 		if st.is_farbox:
 			continue
+		var gate_equal := _stage_needs_scene_equal(def, stage_indices, idx) and not scene_equal_discard
+		if gate_equal:
+			code += "if (abs(texture(t3_depth, SCREEN_UV).r - FRAGCOORD.z) <= 0.000010) {\n"
 		var op := _stage_opcode(st)
 		if op == "LM_LIGHT":
 			if first_color == null:
@@ -2719,18 +3234,26 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 					code += "accum.rgb *= lm_sum;\n"
 					code += "}\n"
 				# Shaded pass: LM_LIGHT stays in light().
+			if gate_equal:
+				code += "}\n"
 			continue
 		if _stage_is_diffuse_after_lm_replace(def, idx):
 			# Sequence LM_REPLACE then FILTER of the same diffuse: light()
 			# already did dest*lm. Sampling the map again squares RGB.
+			if gate_equal:
+				code += "}\n"
 			continue
 		if op == "LM_STYLE":
 			code += _emit_style_sample(def, st, idx)
 			code += _emit_stage_gen(def, st, idx, use_lm, true, def.is_sky)
+			code += _emit_fog_adjust(st, idx, fog_on)
 			code += "style_lm += stage_%d.rgb * stage_%d.a;\n" % [idx, idx]
+			if gate_equal:
+				code += "}\n"
 			continue
 		code += _emit_stage_sample(def, st, idx)
 		code += _emit_stage_gen(def, st, idx, use_lm, additive or unshaded, def.is_sky)
+		code += _emit_fog_adjust(st, idx, fog_on)
 		var keep_under := (not first_color_stage) and st.alpha_func != ALPHA_NONE
 		if keep_under:
 			# Later alphaFunc skips this layer only.
@@ -2757,12 +3280,15 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 			else:
 				code += _emit_stage_blend(st, idx, first_color_stage, not translucent and not additive, preserve_accum_alpha)
 		if st.glow:
-			# Raven glow: extra bloom buffer. Skip if this ADD already went to add_glow / add_lit.
+			# Raven glow keyword stays EMISSION. There is no separate bloom buffer.
+			# Skip if this ADD already went to add_glow / add_lit.
 			var folded_glow := (has_folded_add_pre or has_folded_add_post) \
 					and not first_color_stage and op == "ADD"
 			if not folded_glow:
 				code += "EMISSION += stage_%d.rgb * stage_%d.a;\n" % [idx, idx]
 		first_color_stage = false
+		if gate_equal:
+			code += "}\n"
 	if has_folded_mod:
 		code += "accum.rgb *= fold_mul;\n"
 		if has_folded_add_pre:
@@ -2808,7 +3334,18 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 				code += "ALBEDO += texture(reflect_cube, cube_r).rgb * clamp(cube_m, 0.0, 1.0);\n"
 				code += "}\n"
 			if want_glow:
-				code += "if (tech3_has_glow > 0.5) EMISSION += texture(glow_texture, %s).rgb;\n" % ("t3_comp_uv + t3_off" if def.offset_mode > 0 or want_height else "t3_comp_uv")
+				var glow_uv := "t3_comp_uv + t3_off" if def.offset_mode > 0 or want_height else "t3_comp_uv"
+				var glow_anim_st := _companion_animmap_glow_stage(def)
+				var glow_anim_idx := def.stages.find(glow_anim_st) if glow_anim_st != null else -1
+				if glow_anim_idx >= 0 and stage_indices.has(glow_anim_idx):
+					code += "vec3 glow_rgb = vec3(0.0);\n"
+					for f in glow_anim_st.maps.size():
+						if _frame_glow_logical(str(glow_anim_st.maps[f])) == "":
+							continue
+						code += "if (fr_%d == %d) { glow_rgb = texture(glow_texture_frame_%d, %s).rgb; }\n" % [glow_anim_idx, f, f, glow_uv]
+					code += "if (tech3_has_glow > 0.5) EMISSION += glow_rgb;\n"
+				else:
+					code += "if (tech3_has_glow > 0.5) EMISSION += texture(glow_texture, %s).rgb;\n" % glow_uv
 	# ADD is dest+src. Unshaded blend_add composites ALBEDO only
 	# Pure additive (no lightmap) still needs the emission write.
 	# Additive-before-$lightmap (e.g. glass) stays in ALBEDO so
@@ -2849,8 +3386,9 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 	if has_style_lm:
 		# (base_lm + style_lm * tech3_style_rgb(N) * alpha) * albedo.
 		# ALBEDO * DIFFUSE_LIGHT + EMISSION.
-		# depthFunc equal (q3map_styleMarker2): only where alphatest wrote depth.
-		# Godot has no depth_func_equal; mask by the cutout stage instead.
+		# depthFunc equal on a style lightmap in this pass: the alphatest
+		# already wrote the holes, so mask by that cutout. A split equal
+		# pass with no writer uses the scene depth texture instead.
 		var cidx := _def_cutout_index(def)
 		if cidx >= 0:
 			var cst: StageDef = def.stages[cidx]
@@ -2884,7 +3422,7 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 
 	code += "}\n"
 
-	if (use_lm or vertex_lit) and not unshaded:
+	if (use_lm or vertex_lit or entity_diffuse) and not unshaded:
 		code += "\nvoid light() {\n"
 		code += "vec3 geom_l = normalize((VIEW_MATRIX * vec4(v_geom_n, 0.0)).xyz);\n"
 		code += "bool tech3_lm_pass = LIGHT_IS_DIRECTIONAL && LIGHT_COLOR == vec3(0.0);\n"
@@ -2902,6 +3440,11 @@ func _emit_pass(def: ShaderDef, stage_indices: Array, use_lm: bool, first_pass: 
 				code += "DIFFUSE_LIGHT = lm_sum * ATTENUATION;\n"
 		elif vertex_lit:
 			code += "DIFFUSE_LIGHT = vert_color.rgb * ATTENUATION;\n"
+		elif entity_diffuse:
+			# No lightmap chart. The lightgrid term is already in ALBEDO.
+			# This sentinel contributes the 1 so dynamic lights add as
+			# albedo * (1 + light), the non-additive dlight blend.
+			code += "DIFFUSE_LIGHT = vec3(1.0) * ATTENUATION;\n"
 		code += "} else {\n"
 		if def.cull == CULL_DISABLED:
 			code += "DIFFUSE_LIGHT += abs(dot(NORMAL, LIGHT)) * ATTENUATION * LIGHT_COLOR;\n"
@@ -3043,6 +3586,32 @@ func _light_gloss_uv(def: ShaderDef) -> String:
 	return "vec2 v_eye_off = vec2(0.0);\n#if OFFSET_MAPPING\nif (tech3_has_offset > 0.5) v_eye_off = tech3_parallax(offset_texture, t3_comp_uv, v_eye_ts, %s, %s, dFdx(t3_comp_uv), dFdy(t3_comp_uv));\n#endif\n" % [_ff(def.offset_scale * 0.02), _ff(def.offset_bias)]
 
 
+func _frame_glow_logical(frame_map: String) -> String:
+	var stem := _strip_ext(frame_map)
+	if stem == "" or stem.begins_with("$"):
+		return ""
+	if has_texture(stem + "_glow"):
+		return stem + "_glow"
+	if has_texture(stem + "_luma"):
+		return stem + "_luma"
+	return ""
+
+
+# DarkPlaces binds one skinframe per animmap texture, and each skinframe
+# loads "<frame>_glow". A still base _glow with no later frame glows stays
+# on the single glow_texture path.
+func _companion_animmap_glow_stage(def: ShaderDef) -> StageDef:
+	if (companion_flags & 4) == 0:
+		return null
+	var st := _companion_stage(def)
+	if st == null or st.source != SRC_ANIMMAP or st.maps.size() < 2:
+		return null
+	for f in range(1, st.maps.size()):
+		if _frame_glow_logical(str(st.maps[f])) != "":
+			return st
+	return null
+
+
 func _companion_stage(def: ShaderDef) -> StageDef:
 	for st in def.stages:
 		if st.is_lightmap or st.is_whiteimage or st.is_blackimage or st.maps.is_empty():
@@ -3164,10 +3733,16 @@ func _emit_style_sample(def: ShaderDef, st: StageDef, idx: int) -> String:
 
 
 func _emit_env_uv_helper() -> String:
-	var code := "vec2 tech3_env_uv(vec3 world_p, vec3 world_n, vec3 camera_pos) {\n"
-	code += "vec3 world_viewer = normalize(camera_pos - world_p);\n"
-	code += "vec3 world_r = world_n * (2.0 * dot(world_n, world_viewer)) - world_viewer;\n"
-	code += "return vec2(0.5 + world_r.z * 0.5, 0.5 - world_r.y * 0.5);\n"
+	# RB_CalcEnvironmentTexCoords. Inputs are model space so a rotated
+	# entity turns with the mesh. Quake axes are (-x, z, y). Scale cancels
+	# inside the normalize. st = (0.5 + reflected.y * 0.5, 0.5 - reflected.z * 0.5).
+	var code := "vec2 tech3_env_uv(vec3 model_p, vec3 model_n, vec3 model_cam) {\n"
+	code += "vec3 xyz = vec3(-model_p.x, model_p.z, model_p.y);\n"
+	code += "vec3 normal = normalize(vec3(-model_n.x, model_n.z, model_n.y));\n"
+	code += "vec3 viewer = normalize(vec3(-model_cam.x, model_cam.z, model_cam.y) - xyz);\n"
+	code += "float d = dot(normal, viewer);\n"
+	code += "vec3 reflected = normal * (2.0 * d) - viewer;\n"
+	code += "return vec2(0.5 + reflected.y * 0.5, 0.5 - reflected.z * 0.5);\n"
 	code += "}\n\n"
 	return code
 
@@ -3213,6 +3788,8 @@ func _emit_stage_sample(def: ShaderDef, st: StageDef, idx: int) -> String:
 		code += "vec4 stage_%d = vec4(1.0);\n" % idx
 	elif st.is_blackimage:
 		code += "vec4 stage_%d = vec4(0.0, 0.0, 0.0, 1.0);\n" % idx
+	elif st.source == SRC_VIDEO:
+		code += "vec4 stage_%d = texture(tex_stage_%d_video, uv_%d);\n" % [idx, idx, idx]
 	elif st.maps.size() > 0 and _named_color_glsl(st.maps[0]) != "" and not has_texture(st.maps[0]):
 		code += "vec4 stage_%d = %s;\n" % [idx, _named_color_glsl(st.maps[0])]
 	elif st.source == SRC_ANIMMAP and st.maps.size() > 0:
@@ -3252,13 +3829,17 @@ func _emit_uv(def: ShaderDef, st: StageDef, idx: int) -> String:
 		"environment":
 			return "env_uv"
 		"vector":
-			return "vec2(dot(world_p, vec3(%s, %s, %s)), dot(world_p, vec3(%s, %s, %s)))" % [
-				_ff(-st.tc_gen_s.x), _ff(st.tc_gen_s.z), _ff(st.tc_gen_s.y),
-				_ff(-st.tc_gen_t.x), _ff(st.tc_gen_t.z), _ff(st.tc_gen_t.y)
+			# tess.xyz is model space in Quake units. VERTEX is the authored
+			# mesh, so a moved bmodel keeps the map coordinates.
+			return "vec2(dot(vec3(-VERTEX.x, VERTEX.z, VERTEX.y) * %s, vec3(%s, %s, %s)), dot(vec3(-VERTEX.x, VERTEX.z, VERTEX.y) * %s, vec3(%s, %s, %s)))" % [
+				_ff(_unit_scale), _ff(st.tc_gen_s.x), _ff(st.tc_gen_s.y), _ff(st.tc_gen_s.z),
+				_ff(_unit_scale), _ff(st.tc_gen_t.x), _ff(st.tc_gen_t.y), _ff(st.tc_gen_t.z)
 			]
 		_:
 			if st.is_lightmap:
 				return "UV2"
+			if _def_text_slot(def) >= 0:
+				return "tech3_text_uv(UV)"
 			return "UV"
 
 
@@ -3301,9 +3882,11 @@ func _emit_tcmods(def: ShaderDef, st: StageDef, idx: int, uv_var: String = "") -
 				var sy := v[1] if v.size() > 1 else 1.0
 				code += "%s *= vec2(%s, %s);\n" % [uv, _ff(sx), _ff(sy)]
 			TCMOD_SCROLL:
+				# Q3 subtracts floor(scroll * time) before adding, so a later
+				# scale does not multiply the whole-texel part of the scroll.
 				var ss := v[0] if v.size() > 0 else 0.0
 				var stt := v[1] if v.size() > 1 else 0.0
-				code += "%s += vec2(%s, %s) * %s;\n" % [uv, _ff(ss), _ff(stt), _clk(def)]
+				code += "%s += fract(vec2(%s, %s) * %s);\n" % [uv, _ff(ss), _ff(stt), _clk(def)]
 			TCMOD_STRETCH:
 				var base := v[0] if v.size() > 0 else 1.0
 				var amp := v[1] if v.size() > 1 else 0.0
@@ -3344,6 +3927,159 @@ func _emit_tcmods(def: ShaderDef, st: StageDef, idx: int, uv_var: String = "") -
 	return code
 
 
+func _emit_rgb_wave(def: ShaderDef, idx: int, rgb: PackedStringArray) -> String:
+	# RB_CalcWaveColor: non-noise is clamp(EvalWaveForm * identityLight, 0, 1).
+	# Noise skips identityLight, then clamp 0..1. The framebuffer then scales
+	# by 1<<r_overBrightBits. Lightmaps are already full range, so the scale
+	# is applied only to this wave color.
+	var wave := "tech3_wave(%d, %s, %s, %s, %s, %s)" % [
+		_wave_func(rgb[1]), _clk(def), _ff(_to_float(rgb[2])), _ff(_to_float(rgb[3])),
+		_ff(_to_float(rgb[4])), _ff(_to_float(rgb[5]))
+	]
+	var scale := _overbright_scale()
+	if _gen_is_noise(rgb):
+		if scale == 1.0:
+			return "stage_%d.rgb *= clamp(%s, 0.0, 1.0);\n" % [idx, wave]
+		return "stage_%d.rgb *= clamp(%s, 0.0, 1.0) * %s;\n" % [idx, wave, _ff(scale)]
+	if scale == 1.0:
+		return "stage_%d.rgb *= clamp(%s, 0.0, 1.0);\n" % [idx, wave]
+	return "stage_%d.rgb *= clamp(%s * %s, 0.0, 1.0) * %s;\n" % [idx, wave, _ff(_identity_light()), _ff(scale)]
+
+
+func _pass_needs_entity_rgba(def: ShaderDef, stage_indices: Array) -> bool:
+	for idx in stage_indices:
+		var st: StageDef = def.stages[idx]
+		if st.rgb_gen.size() > 0 and st.rgb_gen[0] in ["ENTITY", "ONEMINUSENTITY", "LIGHTINGDIFFUSEENTITY"]:
+			return true
+		if st.alpha_gen.size() > 0 and st.alpha_gen[0] in ["ENTITY", "ONEMINUSENTITY"]:
+			return true
+	return false
+
+
+func _stage_has_blend_bits(st: StageDef) -> bool:
+	# Empty blend is GLS_DEFAULT (depth mask only). Any blendFunc sets bits.
+	return not st.blend.is_empty()
+
+
+func _fog_adjust_channels(st: StageDef) -> String:
+	# adjustColorsForFog, plus GL_ONE / GL_ONE_MINUS_SRC_COLOR as RGB.
+	# "" means this blend is left alone (the engine skips it too).
+	if st.blend.size() < 2:
+		if st.blend.size() == 1 and st.blend[0] in ["GL_ONE", "ADD"]:
+			return "rgb"
+		return ""
+	var src := st.blend[0]
+	var dst := st.blend[1]
+	if (src == "GL_ONE" and dst == "GL_ONE") \
+			or (src == "GL_ZERO" and dst == "GL_ONE_MINUS_SRC_COLOR") \
+			or (src == "GL_ONE" and dst == "GL_ONE_MINUS_SRC_COLOR"):
+		return "rgb"
+	if src == "GL_SRC_ALPHA" and dst == "GL_ONE_MINUS_SRC_ALPHA":
+		return "alpha"
+	if src == "GL_ONE" and dst == "GL_ONE_MINUS_SRC_ALPHA":
+		return "rgba"
+	return ""
+
+
+func _pass_wants_fog_adjust(def: ShaderDef, stage_indices: Array) -> bool:
+	# The engine only adjusts when stages[0] is also blended.
+	if def.stages.is_empty() or not _stage_has_blend_bits(def.stages[0]):
+		return false
+	for idx in stage_indices:
+		if _fog_adjust_channels(def.stages[idx]) != "":
+			return true
+	return false
+
+
+func _emit_fog_adjust(st: StageDef, idx: int, fog_on: bool) -> String:
+	if not fog_on:
+		return ""
+	var ch := _fog_adjust_channels(st)
+	var code := ""
+	if ch == "rgb" or ch == "rgba":
+		code += "stage_%d.rgb *= t3_fog_keep;\n" % idx
+	if ch == "alpha" or ch == "rgba":
+		code += "stage_%d.a *= t3_fog_keep;\n" % idx
+	return code
+
+
+func _emit_surf_fog_glsl() -> String:
+	# Same span as the fullscreen fog pass. 1 - sqrt(span/depthForOpaque)
+	# is what RB_CalcModulate*ByFog multiplies by. Several volumes take the
+	# largest factor; Q3 uses the one fog the face was assigned.
+	var code := "uniform vec4 t3_fog_info[32];\n"
+	code += "uniform float t3_fog_nplanes[32];\n"
+	code += "uniform vec4 t3_fog_planes[512];\n"
+	code += "uniform vec4 t3_fog_mins[32];\n"
+	code += "uniform vec4 t3_fog_maxs[32];\n"
+	code += "uniform int t3_fog_count = 0;\n"
+	code += "bool tech3_fog_box(vec3 bmin, vec3 bmax, vec3 eye, vec3 dir, float dist) {\n"
+	code += "float t0 = 0.0;\n"
+	code += "float t1 = dist;\n"
+	code += "vec3 inv = vec3(\n"
+	code += "abs(dir.x) > 0.000001 ? 1.0 / dir.x : 1.0e8,\n"
+	code += "abs(dir.y) > 0.000001 ? 1.0 / dir.y : 1.0e8,\n"
+	code += "abs(dir.z) > 0.000001 ? 1.0 / dir.z : 1.0e8\n"
+	code += ");\n"
+	code += "vec3 ta = (bmin - eye) * inv;\n"
+	code += "vec3 tb = (bmax - eye) * inv;\n"
+	code += "vec3 tmin = min(ta, tb);\n"
+	code += "vec3 tmax = max(ta, tb);\n"
+	code += "t0 = max(t0, max(tmin.x, max(tmin.y, tmin.z)));\n"
+	code += "t1 = min(t1, min(tmax.x, min(tmax.y, tmax.z)));\n"
+	code += "return t1 >= t0;\n"
+	code += "}\n"
+	code += "float tech3_fog_span(int base, int nplanes, vec3 eye, vec3 dir, float dist) {\n"
+	code += "float t0 = 0.0;\n"
+	code += "float t1 = dist;\n"
+	code += "for (int i = 0; i < 16; i++) {\n"
+	code += "if (i >= nplanes) {\n"
+	code += "break;\n"
+	code += "}\n"
+	code += "vec4 pl = t3_fog_planes[base + i];\n"
+	code += "float denom = dot(pl.xyz, dir);\n"
+	code += "float pd = dot(pl.xyz, eye) - pl.w;\n"
+	code += "if (abs(denom) < 0.000001) {\n"
+	code += "if (pd > 0.001) {\n"
+	code += "return 0.0;\n"
+	code += "}\n"
+	code += "continue;\n"
+	code += "}\n"
+	code += "float t = -pd / denom;\n"
+	code += "if (denom > 0.0) {\n"
+	code += "t1 = min(t1, t);\n"
+	code += "} else {\n"
+	code += "t0 = max(t0, t);\n"
+	code += "}\n"
+	code += "}\n"
+	code += "return max(t1 - max(t0, 0.0), 0.0);\n"
+	code += "}\n"
+	code += "float tech3_surf_fog(vec3 eye, vec3 world_pos) {\n"
+	code += "vec3 delta = world_pos - eye;\n"
+	code += "float dist = length(delta);\n"
+	code += "vec3 dir = dist > 0.0001 ? delta / dist : vec3(0.0, 0.0, 1.0);\n"
+	code += "float best = 0.0;\n"
+	code += "for (int v = 0; v < 32; v++) {\n"
+	code += "if (v >= t3_fog_count) {\n"
+	code += "break;\n"
+	code += "}\n"
+	code += "float depth_for_opaque = t3_fog_info[v].a;\n"
+	code += "if (depth_for_opaque <= 0.0) {\n"
+	code += "continue;\n"
+	code += "}\n"
+	code += "if (!tech3_fog_box(t3_fog_mins[v].xyz, t3_fog_maxs[v].xyz, eye, dir, dist)) {\n"
+	code += "continue;\n"
+	code += "}\n"
+	code += "int nplanes = int(t3_fog_nplanes[v]);\n"
+	code += "float span = tech3_fog_span(v * 16, nplanes, eye, dir, dist);\n"
+	code += "float a = sqrt(clamp(span / depth_for_opaque, 0.0, 1.0));\n"
+	code += "best = max(best, a);\n"
+	code += "}\n"
+	code += "return best;\n"
+	code += "}\n"
+	return code
+
+
 func _emit_stage_gen(def: ShaderDef, st: StageDef, idx: int, use_lm: bool = false, tint_vertex_in_frag: bool = false, for_sky: bool = false) -> String:
 	var code := ""
 	var rgb := st.rgb_gen
@@ -3352,10 +4088,7 @@ func _emit_stage_gen(def: ShaderDef, st: StageDef, idx: int, use_lm: bool = fals
 	elif rgb.size() == 0:
 		pass
 	elif rgb[0] == "WAVE" and rgb.size() >= 6:
-		code += "stage_%d.rgb *= clamp(tech3_wave(%d, %s, %s, %s, %s, %s), 0.0, 1.0);\n" % [
-			idx, _wave_func(rgb[1]), _clk(def), _ff(_to_float(rgb[2])), _ff(_to_float(rgb[3])),
-			_ff(_to_float(rgb[4])), _ff(_to_float(rgb[5]))
-		]
+		code += _emit_rgb_wave(def, idx, rgb)
 	elif rgb[0] == "VERTEX" or rgb[0] == "EXACTVERTEX":
 		if use_lm or tint_vertex_in_frag:
 			code += "stage_%d.rgb *= COLOR.rgb;\n" % idx
@@ -3363,46 +4096,75 @@ func _emit_stage_gen(def: ShaderDef, st: StageDef, idx: int, use_lm: bool = fals
 		code += "stage_%d.rgb *= vec3(%s, %s, %s);\n" % [
 			idx, _ff(_to_float(rgb[1])), _ff(_to_float(rgb[2])), _ff(_to_float(rgb[3]))
 		]
-	elif rgb[0] == "ENTITY" or rgb[0] == "LIGHTINGDIFFUSE" or rgb[0] == "LIGHTINGDIFFUSEENTITY":
-		code += "stage_%d.rgb *= COLOR.rgb;\n" % idx
-	elif rgb[0] == "ONEMINUSENTITY" or rgb[0] == "ONEMINUSVERTEX":
+	elif rgb[0] == "LIGHTINGDIFFUSE":
+		code += "stage_%d.rgb *= t3_ent_diff;\n" % idx
+	elif rgb[0] == "LIGHTINGDIFFUSEENTITY":
+		code += "stage_%d.rgb *= t3_ent_diff * tech3_entity_rgba.rgb;\n" % idx
+		if st.alpha_gen.is_empty():
+			code += "stage_%d.a *= tech3_entity_rgba.a;\n" % idx
+	elif rgb[0] == "ENTITY":
+		code += "stage_%d.rgb *= tech3_entity_rgba.rgb;\n" % idx
+	elif rgb[0] == "ONEMINUSENTITY":
+		code += "stage_%d.rgb *= (vec3(1.0) - tech3_entity_rgba.rgb);\n" % idx
+	elif rgb[0] == "ONEMINUSVERTEX":
 		code += "stage_%d.rgb *= (vec3(1.0) - COLOR.rgb);\n" % idx
 	elif rgb[0] == "IDENTITYLIGHTING":
+		# CGEN_IDENTITY_LIGHTING writes identityLight, then the framebuffer
+		# multiplies by 1<<overbrightBits. That product is 1, so this stays a no-op.
 		pass
 
 	var ag := st.alpha_gen
 	if ag.size() == 0:
 		pass
 	elif ag[0] == "WAVE" and ag.size() >= 6:
-		code += "stage_%d.a *= tech3_wave(%d, %s, %s, %s, %s, %s);\n" % [
+		# EvalWaveFormClamped: vertex alpha is held in 0..1. A sin 0 1 wave
+		# is negative for half the cycle; leaving that unclamped inverts blend.
+		code += "stage_%d.a *= clamp(tech3_wave(%d, %s, %s, %s, %s, %s), 0.0, 1.0);\n" % [
 			idx, _wave_func(ag[1]), _clk(def), _ff(_to_float(ag[2])), _ff(_to_float(ag[3])),
 			_ff(_to_float(ag[4])), _ff(_to_float(ag[5]))
 		]
-	elif ag[0] == "VERTEX" or ag[0] == "ENTITY":
+	elif ag[0] == "VERTEX":
 		# q3 vertex color alpha modulates the texture (GL_MODULATE)
 		code += "stage_%d.a *= COLOR.a;\n" % idx
-	elif ag[0] == "ONEMINUSVERTEX" or ag[0] == "ONEMINUSENTITY":
+	elif ag[0] == "ENTITY":
+		code += "stage_%d.a *= tech3_entity_rgba.a;\n" % idx
+	elif ag[0] == "ONEMINUSVERTEX":
 		code += "stage_%d.a *= (1.0 - COLOR.a);\n" % idx
+	elif ag[0] == "ONEMINUSENTITY":
+		code += "stage_%d.a *= (1.0 - tech3_entity_rgba.a);\n" % idx
 	elif ag[0] == "CONST" and ag.size() >= 2:
 		# AGEN_CONST is the GL vertex alpha, texture env still modulates.
 		code += "stage_%d.a *= %s;\n" % [idx, _ff(_to_float(ag[1]))]
 	elif ag[0] == "PORTAL" and ag.size() >= 2:
 		var rng := _to_float(ag[1]) * (1.0 / maxf(_unit_scale, 0.0001))
 		code += "stage_%d.a *= clamp(length(VERTEX) / max(%s, 0.001), 0.0, 1.0);\n" % [idx, _ff(rng)]
-	elif ag[0] == "DOT":
-		code += "stage_%d.a *= clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0);\n" % idx
-	elif ag[0] == "ONEMINUSDOT":
-		code += "stage_%d.a *= (1.0 - clamp(dot(normalize(NORMAL), normalize(VIEW)), 0.0, 1.0));\n" % idx
+	elif ag[0] == "DOT" or ag[0] == "ONEMINUSDOT":
+		# OpenJK parses these and the shade switch has no case, so alpha
+		# stays whatever rgbGen wrote.
+		pass
 	elif ag[0] == "LIGHTINGSPECULAR":
-		# Specular lives in alpha in Q3. Replacing alpha with 1 paints the
-		# whole card. Keep the map alpha and modulate it by the spec term.
+		# RB_CalcSpecularAlpha. Writes alpha only; RGB is the map.
+		# lightOrigin is the Quake constant (-960, 1980, 96). Godot stores
+		# that as (-x, z, y) / unit_scale.
+		# lightDir = normalize(lightOrigin - xyz)
+		# d = dot(normal, lightDir)                 # not clamped
+		# reflected = 2 * d * normal - lightDir
+		# l = dot(reflected, normalize(viewOrigin - xyz))
+		# alpha = 0 when l < 0, else min(l^4, 1)
+		# GL_MODULATE multiplies that by the texture alpha. VIEW is the
+		# normalized vector from the fragment to the camera.
+		var us := maxf(_unit_scale, 0.0001)
 		code += "{\n"
+		code += "vec3 spec_light = (VIEW_MATRIX * vec4(%s, %s, %s, 1.0)).xyz;\n" % [
+			_ff(960.0 / us), _ff(96.0 / us), _ff(1980.0 / us)
+		]
+		code += "vec3 spec_ld = normalize(spec_light - VERTEX);\n"
 		code += "vec3 spec_n = normalize(NORMAL);\n"
-		code += "vec3 spec_v = normalize(VIEW);\n"
-		code += "float spec_%d = pow(max(dot(spec_n, spec_v), 0.0), 16.0);\n" % idx
-		code += "float tex_a_%d = stage_%d.a;\n" % [idx, idx]
-		code += "stage_%d.rgb += stage_%d.rgb * spec_%d * 0.5;\n" % [idx, idx, idx]
-		code += "stage_%d.a = tex_a_%d * spec_%d;\n" % [idx, idx, idx]
+		code += "float spec_d = dot(spec_n, spec_ld);\n"
+		code += "vec3 spec_r = spec_n * (2.0 * spec_d) - spec_ld;\n"
+		code += "float spec_l = dot(spec_r, VIEW);\n"
+		code += "float spec_%d = spec_l > 0.0 ? spec_l * spec_l * spec_l * spec_l : 0.0;\n" % idx
+		code += "stage_%d.a *= min(spec_%d, 1.0);\n" % [idx, idx]
 		code += "}\n"
 	return code
 
@@ -3416,7 +4178,7 @@ func _emit_alpha_keep_under(st: StageDef, idx: int) -> String:
 		ALPHA_GE128:
 			return "	if (stage_%d.a >= 0.5) {\n" % idx
 		ALPHA_GE192:
-			return "	if (stage_%d.a >= 0.753) {\n" % idx
+			return "	if (stage_%d.a >= %s) {\n" % [idx, _ff(192.0 / 255.0)]
 		_:
 			return ""
 
@@ -3430,7 +4192,7 @@ func _emit_alpha_func(st: StageDef, idx: int) -> String:
 		ALPHA_GE128:
 			return "	if (stage_%d.a < 0.5) { discard; }\n" % idx
 		ALPHA_GE192:
-			return "	if (stage_%d.a < 0.753) { discard; }\n" % idx
+			return "	if (stage_%d.a < %s) { discard; }\n" % [idx, _ff(192.0 / 255.0)]
 		_:
 			return ""
 
@@ -3663,9 +4425,15 @@ func _apply_textures(mat: ShaderMaterial, def: ShaderDef, lightmap_texture: Text
 		var st: StageDef = def.stages[i]
 		if st.is_lightmap or st.is_whiteimage or st.is_blackimage or st.is_farbox:
 			continue
+		if st.source == SRC_VIDEO:
+			if st.maps.size() > 0:
+				mat.set_meta("tech3_video_%d" % i, st.maps[0])
+			continue
 		if st.maps.size() > 0 and _named_color_glsl(st.maps[0]) != "" and not has_texture(st.maps[0]):
 			continue
 		if st.source == SRC_ANIMMAP:
+			if st.maps.size() > 0:
+				mat.set_shader_parameter("stage_%d_anim_fps" % i, st.anim_fps)
 			for f in st.maps.size():
 				var fr := resolve_texture(st.maps[f])
 				if fr:
@@ -3681,6 +4449,33 @@ func _apply_textures(mat: ShaderMaterial, def: ShaderDef, lightmap_texture: Text
 		mat.set_shader_parameter("tex_stage_0", resolve_texture(def.editor_image))
 
 
+## Use worldspawn sky as the farbox when the existing six-face loader finds
+## the images. Does not add game-data search paths. Returns true if bound.
+## Usage: if lib.apply_worldspawn_sky_name("unit1_"): ...
+func apply_worldspawn_sky_name(sky_name: String) -> bool:
+	var name := sky_name.strip_edges()
+	if name == "":
+		return false
+	var cube := _sky_cubemap_from_prefix(name)
+	if cube == null:
+		return false
+	for def in shaders.values():
+		if def == null or not def.is_sky:
+			continue
+		if def.skyparms.size() < 3:
+			def.skyparms = PackedStringArray([name, "512", "-"])
+		else:
+			def.skyparms[0] = name
+		if def.stages.is_empty():
+			var st := StageDef.new()
+			st.is_farbox = true
+			st.maps = PackedStringArray([name])
+			def.stages.append(st)
+	_material_cache.clear()
+	_shader_cache.clear()
+	return true
+
+
 func _sky_farbox(def: ShaderDef) -> String:
 	if !def or not def.is_sky or def.skyparms.is_empty():
 		return ""
@@ -3688,6 +4483,63 @@ func _sky_farbox(def: ShaderDef) -> String:
 	if fb == "" or fb == "-":
 		return ""
 	return fb
+
+
+func _water_ripple_normal() -> Texture2D:
+	if _water_ripple_tex:
+		return _water_ripple_tex
+	var n := 128
+	var height := PackedFloat32Array()
+	height.resize(n * n)
+	for y in n:
+		for x in n:
+			height[y * n + x] = _water_ripple_fbm(float(x) / float(n), float(y) / float(n))
+	var img := Image.create(n, n, false, Image.FORMAT_RGB8)
+	for y in n:
+		for x in n:
+			var xl := height[y * n + ((x - 1 + n) % n)]
+			var xr := height[y * n + ((x + 1) % n)]
+			var yd := height[((y - 1 + n) % n) * n + x]
+			var yu := height[((y + 1) % n) * n + x]
+			var nx := (xl - xr) * 2.6
+			var ny := (yd - yu) * 2.6
+			var nz := 1.0
+			var inv := 1.0 / sqrt(nx * nx + ny * ny + nz * nz)
+			img.set_pixel(x, y, Color(nx * inv * 0.5 + 0.5, ny * inv * 0.5 + 0.5, nz * inv * 0.5 + 0.5))
+	img.generate_mipmaps()
+	_water_ripple_tex = ImageTexture.create_from_image(img)
+	return _water_ripple_tex
+
+
+func _water_ripple_fbm(u: float, v: float) -> float:
+	var sum := 0.0
+	var amp := 0.5
+	var freq := 4.0
+	for _i in 4:
+		sum += _water_ripple_noise(u * freq, v * freq) * amp
+		freq *= 2.03
+		amp *= 0.5
+	return sum
+
+
+func _water_ripple_noise(x: float, y: float) -> float:
+	var x0 := int(floor(x))
+	var y0 := int(floor(y))
+	var fx := x - float(x0)
+	var fy := y - float(y0)
+	fx = fx * fx * (3.0 - 2.0 * fx)
+	fy = fy * fy * (3.0 - 2.0 * fy)
+	var a := _water_ripple_hash(x0, y0)
+	var b := _water_ripple_hash(x0 + 1, y0)
+	var c := _water_ripple_hash(x0, y0 + 1)
+	var d := _water_ripple_hash(x0 + 1, y0 + 1)
+	return lerpf(lerpf(a, b, fx), lerpf(c, d, fx), fy)
+
+
+func _water_ripple_hash(x: int, y: int) -> float:
+	var n := (x * 374761393 + y * 668265263) & 0x7fffffff
+	n = (n ^ (n >> 13)) * 1274126177
+	return float(n & 0xffff) / 65535.0
 
 
 func _sky_cubemap_from_prefix(prefix: String) -> Cubemap:

@@ -55,7 +55,9 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 				},
 				{
 					"name":"entity_map",
-					"default_value": "res://addons/tech3bsp/examples/entities.cfg",
+					"default_value":load("res://addons/tech3bsp/examples/tech3_entities.tres"),
+					"property_hint":PROPERTY_HINT_RESOURCE_TYPE,
+					"hint_string":"Tech3Entities"
 				},
 				{
 					"name":"print_missing_entities",
@@ -146,6 +148,14 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 					"default_value":false
 				},
 				{
+					"name":"flare_size",
+					"default_value": 40.0
+				},
+				{
+					"name":"flare_coeff",
+					"default_value": 150.0
+				},
+				{
 					"name":"import_surface_sprites",
 					"default_value":true
 				},
@@ -179,6 +189,8 @@ func _get_import_options(path: String, preset_index: int) -> Array[Dictionary]:
 func _get_option_visibility(path: String, option_name: StringName, options: Dictionary) -> bool:
 	if option_name == &"shadow_opacity":
 		return bool(options.get("entity_shadow_light", false))
+	if option_name == &"flare_size" or option_name == &"flare_coeff":
+		return bool(options.get("import_billboards", false))
 	return true
 
 

@@ -1,5 +1,8 @@
 @tool
 class_name BSPScene extends Node3D
+# Main scene for all imported BSP data
+# Provides a public API for useful lightmap/lightgrid methods.
+
 
 # Q3 / JA MAX_LIGHT_STYLES. Texture is 64 wide so index 0-63 map 1:1.
 const STYLE_COUNT := 64
@@ -33,18 +36,42 @@ const STYLE_OFF := "a"
 
 @export var worldspawn := {}
 
-@export var light_grid_ambient: Texture3D = null
-@export var light_grid_direct: Texture3D = null
-@export var light_grid_cartesian: Texture3D = null
-@export var light_grid_ambient_1: Texture3D = null
-@export var light_grid_ambient_2: Texture3D = null
-@export var light_grid_ambient_3: Texture3D = null
-@export var light_grid_direct_1: Texture3D = null
-@export var light_grid_direct_2: Texture3D = null
-@export var light_grid_direct_3: Texture3D = null
-@export var light_grid_styles: Texture3D = null
+## Quake 2 / FTE worldspawn sky name. Empty when the map did not set sky.
+@export var sky_name := ""
+## skyrotate, degrees per second. 0 leaves the sky unrotated.
+@export var sky_rotate := 0.0
+## skyaxis after tech3_to_gd. Default Quake 0 0 1 becomes Godot +Y.
+@export var sky_axis := Vector3(0.0, 1.0, 0.0)
+## skyautorotate. True advances sky_rotate with tech3_time. False holds
+## a static angle of sky_rotate degrees.
+@export var sky_autorotate := true
+
+## Quake units per Godot unit. Matches the importer unit_scale.
+@export var unit_scale := 32.0
+## Q3/Raven r_flares. When false, imported flares stay hidden.
+@export var flares_enabled := true
+## Q3 r_flareSize. Screen size is relative to a 640-wide view.
+@export var flare_size := 40.0
+## Q3 r_flareCoeff. Higher values keep flares brighter farther away.
+@export var flare_coeff := 150.0
+## True when the imported map uses world-radius flares (RBSP / Jedi Academy path).
+## IBSP 46 and IBSP 47 use screen-size flares. Drawing reads each flare's raven_mode.
+@export var raven_flares := false
+
+## Raw lightgrid data kept for fast CPU lookup and for building the
+## Texture3Ds that feed the entity shaders. Each slot is a PackedByteArray
+## of cell_count * 8 bytes in IBSP layout: ambient R, G, B, direct R, G, B,
+## lat, lng. Up to 4 slots (style 0–3). Stored in original BSP cell order.
+@export var light_grid_raw_slots: Array[PackedByteArray] = []
+## 4 style indices per cell (0–255; 255 = none). Same cell order as the slots.
+@export var light_grid_styles_raw: PackedByteArray = PackedByteArray()
+## Cell counts in Quake order (x, y, z).
+@export var light_grid_dims: Vector3i = Vector3i.ZERO
 @export var light_grid_normalize := Vector3.ZERO
 @export var light_grid_offset := Vector3.ZERO
+## When true, byte colors are treated as sRGB and converted to linear
+## before they go into the Texture3Ds (matches the importer).
+@export var light_grid_srgb := false
 
 # 64 slots shared by RBSP face/grid pages, IBSP q3map2 style stages, and
 # styled Omni/Spot. Index 0 is static (weight 1). 1-11 are Quake patterns
@@ -63,6 +90,7 @@ const STYLE_OFF := "a"
 # Frame-delta clock written to the tech3_time shader global.
 # Pausing this node (or the tree) freezes materials and styled lights together.
 var tech3_time: float = 0.0
+static var _sky_globals_ready: bool = false
 var _style_weight_img: Image
 var _style_weight_tex: ImageTexture
 var _style_tick: int = -1
@@ -74,35 +102,10 @@ func _ready() -> void:
 	_init_style_table()
 	Tech3Noise.ensure_shader_global()
 	_ensure_style_weight_tex()
-	# let's assume the globals are there if we have these values
-	if light_grid_ambient and light_grid_direct:
-		RenderingServer.global_shader_parameter_set(&"light_grid_ambient", light_grid_ambient)
-		RenderingServer.global_shader_parameter_set(&"light_grid_direct", light_grid_direct)
-		RenderingServer.global_shader_parameter_set(&"light_grid_cartesian", light_grid_cartesian)
-		RenderingServer.global_shader_parameter_set(&"light_grid_ambient_1", light_grid_ambient_1)
-		RenderingServer.global_shader_parameter_set(&"light_grid_ambient_2", light_grid_ambient_2)
-		RenderingServer.global_shader_parameter_set(&"light_grid_ambient_3", light_grid_ambient_3)
-		RenderingServer.global_shader_parameter_set(&"light_grid_direct_1", light_grid_direct_1)
-		RenderingServer.global_shader_parameter_set(&"light_grid_direct_2", light_grid_direct_2)
-		RenderingServer.global_shader_parameter_set(&"light_grid_direct_3", light_grid_direct_3)
-		RenderingServer.global_shader_parameter_set(&"light_grid_styles", light_grid_styles)
-		RenderingServer.global_shader_parameter_set(&"light_grid_normalize", light_grid_normalize)
-		RenderingServer.global_shader_parameter_set(&"light_grid_offset", light_grid_offset)
-	else: # probably not using the lightgrid for this map, let's clear out the globals just in case.
-		for key in [
-			"light_grid_ambient", "light_grid_direct", "light_grid_cartesian",
-			"light_grid_ambient_1", "light_grid_ambient_2", "light_grid_ambient_3",
-			"light_grid_direct_1", "light_grid_direct_2", "light_grid_direct_3",
-			"light_grid_styles",
-		]:
-			if ProjectSettings.has_setting("shader_globals/%s" % key):
-				RenderingServer.global_shader_parameter_set(StringName(key), null)
-		if ProjectSettings.has_setting("shader_globals/light_grid_normalize"):
-			RenderingServer.global_shader_parameter_set(&"light_grid_normalize", Vector3.ZERO)
-		if ProjectSettings.has_setting("shader_globals/light_grid_offset"):
-			RenderingServer.global_shader_parameter_set(&"light_grid_offset", Vector3.ZERO)
+	_rebuild_and_bind_lightgrid()
 
 	tech3_time = 0.0
+	apply_sky_rotation()
 
 
 func _process(delta: float) -> void:
@@ -112,6 +115,42 @@ func _process(delta: float) -> void:
 		tech3_time += delta
 	RenderingServer.global_shader_parameter_set(&"tech3_time", tech3_time)
 	_upload_style_weights(false)
+
+
+## Bind worldspawn sky rotation to the sky shader globals.
+## Usage: scene.apply_sky_rotation()
+func apply_sky_rotation() -> void:
+	_ensure_sky_globals()
+	var axis := sky_axis
+	if axis.length_squared() < 0.000001:
+		axis = Vector3.UP
+	else:
+		axis = axis.normalized()
+	RenderingServer.global_shader_parameter_set(&"tech3_sky_axis", axis)
+	RenderingServer.global_shader_parameter_set(&"tech3_sky_rotate", sky_rotate)
+	RenderingServer.global_shader_parameter_set(&"tech3_sky_autorotate", 1.0 if sky_autorotate else 0.0)
+
+
+## Current sky angle in degrees.
+## Usage: var deg := scene.sky_rotation_degrees()
+func sky_rotation_degrees() -> float:
+	return Tech3BSPReader.sky_rotation_degrees(sky_rotate, sky_autorotate, tech3_time)
+
+
+func _ensure_sky_globals() -> void:
+	if _sky_globals_ready:
+		return
+	_ensure_sky_global(&"tech3_sky_axis", RenderingServer.GLOBAL_VAR_TYPE_VEC3, Vector3(0.0, 1.0, 0.0))
+	_ensure_sky_global(&"tech3_sky_rotate", RenderingServer.GLOBAL_VAR_TYPE_FLOAT, 0.0)
+	_ensure_sky_global(&"tech3_sky_autorotate", RenderingServer.GLOBAL_VAR_TYPE_FLOAT, 1.0)
+	_sky_globals_ready = true
+
+
+func _ensure_sky_global(key: StringName, type: int, value: Variant) -> void:
+	var path := "shader_globals/%s" % String(key)
+	if ProjectSettings.has_setting(path):
+		return
+	RenderingServer.global_shader_parameter_add(key, type, value)
 
 
 func _init_style_table() -> void:
@@ -430,6 +469,279 @@ func style_weight(index: int) -> float:
 		float(wave.get("phase", DEFAULT_STYLE_PHASE)),
 		float(wave.get("freq", DEFAULT_STYLE_FREQ))
 	), 0.0, 1.0)
+
+
+## Build the lightgrid Texture3Ds from the raw arrays and bind them as
+## global shader parameters. Called from _ready; also safe to call again
+## if the raw data is replaced at runtime.
+func _rebuild_and_bind_lightgrid() -> void:
+	if light_grid_raw_slots.is_empty() or light_grid_dims == Vector3i.ZERO:
+		_clear_lightgrid_globals()
+		return
+
+	var tex_w: int = light_grid_dims.x
+	var tex_h: int = light_grid_dims.z
+	var tex_d: int = light_grid_dims.y
+	var slice_rgb := tex_w * tex_h * 3
+	var slice_rgba := tex_w * tex_h * 4
+
+	var amb_imgs: Array[Image] = _lightgrid_rgb_volume(0, tex_w, tex_h, tex_d, slice_rgb, true)
+	var dir_imgs: Array[Image] = _lightgrid_rgb_volume(0, tex_w, tex_h, tex_d, slice_rgb, false)
+	var cart_imgs: Array[Image] = _lightgrid_cartesian_volume(tex_w, tex_h, tex_d, slice_rgb)
+
+	var extra_amb: Array[ImageTexture3D] = []
+	var extra_dir: Array[ImageTexture3D] = []
+	for k in range(1, 4):
+		var ea := _lightgrid_rgb_volume(k, tex_w, tex_h, tex_d, slice_rgb, true)
+		var ed := _lightgrid_rgb_volume(k, tex_w, tex_h, tex_d, slice_rgb, false)
+		extra_amb.append(_make_tex3d(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, ea))
+		extra_dir.append(_make_tex3d(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, ed))
+
+	var style_imgs := _lightgrid_style_volume(tex_w, tex_h, tex_d, slice_rgba)
+
+	var ambient_tex := _make_tex3d(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, amb_imgs)
+	var direct_tex := _make_tex3d(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, dir_imgs)
+	var cartesian_tex := _make_tex3d(Image.FORMAT_RGB8, tex_w, tex_h, tex_d, cart_imgs)
+	var styles_tex := _make_tex3d(Image.FORMAT_RGBA8, tex_w, tex_h, tex_d, style_imgs)
+
+	RenderingServer.global_shader_parameter_set(&"light_grid_ambient", ambient_tex)
+	RenderingServer.global_shader_parameter_set(&"light_grid_direct", direct_tex)
+	RenderingServer.global_shader_parameter_set(&"light_grid_cartesian", cartesian_tex)
+	RenderingServer.global_shader_parameter_set(&"light_grid_ambient_1", extra_amb[0])
+	RenderingServer.global_shader_parameter_set(&"light_grid_ambient_2", extra_amb[1])
+	RenderingServer.global_shader_parameter_set(&"light_grid_ambient_3", extra_amb[2])
+	RenderingServer.global_shader_parameter_set(&"light_grid_direct_1", extra_dir[0])
+	RenderingServer.global_shader_parameter_set(&"light_grid_direct_2", extra_dir[1])
+	RenderingServer.global_shader_parameter_set(&"light_grid_direct_3", extra_dir[2])
+	RenderingServer.global_shader_parameter_set(&"light_grid_styles", styles_tex)
+	RenderingServer.global_shader_parameter_set(&"light_grid_normalize", light_grid_normalize)
+	RenderingServer.global_shader_parameter_set(&"light_grid_offset", light_grid_offset)
+
+
+func _clear_lightgrid_globals() -> void:
+	for key in [
+		"light_grid_ambient", "light_grid_direct", "light_grid_cartesian",
+		"light_grid_ambient_1", "light_grid_ambient_2", "light_grid_ambient_3",
+		"light_grid_direct_1", "light_grid_direct_2", "light_grid_direct_3",
+		"light_grid_styles",
+	]:
+		if ProjectSettings.has_setting("shader_globals/%s" % key):
+			RenderingServer.global_shader_parameter_set(StringName(key), null)
+	if ProjectSettings.has_setting("shader_globals/light_grid_normalize"):
+		RenderingServer.global_shader_parameter_set(&"light_grid_normalize", Vector3.ZERO)
+	if ProjectSettings.has_setting("shader_globals/light_grid_offset"):
+		RenderingServer.global_shader_parameter_set(&"light_grid_offset", Vector3.ZERO)
+
+
+func _make_tex3d(fmt: int, w: int, h: int, d: int, images: Array) -> ImageTexture3D:
+	var tex := ImageTexture3D.new()
+	tex.create(fmt, w, h, d, false, images)
+	return tex
+
+
+func _lightgrid_decode_color(r: int, g: int, b: int) -> Color:
+	var c := Color(r / 255.0, g / 255.0, b / 255.0)
+	if light_grid_srgb:
+		c = c.srgb_to_linear()
+	return c
+
+
+func _lightgrid_rgb_volume(slot_index: int, tex_w: int, tex_h: int, tex_d: int, slice_len: int, ambient: bool) -> Array[Image]:
+	var imgs: Array[Image] = []
+	var slot: PackedByteArray = PackedByteArray()
+	if slot_index < light_grid_raw_slots.size():
+		slot = light_grid_raw_slots[slot_index]
+	var channel_off: int = 0 if ambient else 3
+	for tw in range(tex_d):
+		var iy := tw
+		var data := PackedByteArray()
+		data.resize(slice_len)
+		var pi := 0
+		for ty in range(tex_h):
+			var iz := ty
+			for tx in range(tex_w):
+				var ix: int = tex_w - 1 - tx
+				var cell: int = ((iz * light_grid_dims.y + iy) * light_grid_dims.x + ix) * 8
+				if cell + channel_off + 2 >= slot.size():
+					pi += 3
+					continue
+				var col := _lightgrid_decode_color(slot[cell + channel_off], slot[cell + channel_off + 1], slot[cell + channel_off + 2])
+				data[pi] = col.r8
+				data[pi + 1] = col.g8
+				data[pi + 2] = col.b8
+				pi += 3
+		var img := Image.new()
+		img.set_data(tex_w, tex_h, false, Image.FORMAT_RGB8, data)
+		imgs.append(img)
+	return imgs
+
+
+func _lightgrid_cartesian_volume(tex_w: int, tex_h: int, tex_d: int, slice_len: int) -> Array[Image]:
+	var imgs: Array[Image] = []
+	var slot: PackedByteArray = light_grid_raw_slots[0] if not light_grid_raw_slots.is_empty() else PackedByteArray()
+	for tw in range(tex_d):
+		var iy := tw
+		var data := PackedByteArray()
+		data.resize(slice_len)
+		var pi := 0
+		for ty in range(tex_h):
+			var iz := ty
+			for tx in range(tex_w):
+				var ix: int = tex_w - 1 - tx
+				var cell: int = ((iz * light_grid_dims.y + iy) * light_grid_dims.x + ix) * 8
+				if cell + 7 >= slot.size():
+					pi += 3
+					continue
+				var cart: Vector3 = _lightgrid_spherical_to_cartesian(slot[cell + 6], slot[cell + 7])
+				data[pi] = int((cart.x * 0.5 + 0.5) * 255.0)
+				data[pi + 1] = int((cart.y * 0.5 + 0.5) * 255.0)
+				data[pi + 2] = int((cart.z * 0.5 + 0.5) * 255.0)
+				pi += 3
+		var img := Image.new()
+		img.set_data(tex_w, tex_h, false, Image.FORMAT_RGB8, data)
+		imgs.append(img)
+	return imgs
+
+
+func _lightgrid_style_volume(tex_w: int, tex_h: int, tex_d: int, slice_len: int) -> Array[Image]:
+	var imgs: Array[Image] = []
+	var styles: PackedByteArray = light_grid_styles_raw
+	for tw in range(tex_d):
+		var iy := tw
+		var data := PackedByteArray()
+		data.resize(slice_len)
+		data.fill(255)
+		var pi := 0
+		for ty in range(tex_h):
+			var iz := ty
+			for tx in range(tex_w):
+				var ix: int = tex_w - 1 - tx
+				var cell: int = ((iz * light_grid_dims.y + iy) * light_grid_dims.x + ix) * 4
+				if cell + 3 < styles.size():
+					data[pi] = styles[cell]
+					data[pi + 1] = styles[cell + 1]
+					data[pi + 2] = styles[cell + 2]
+					data[pi + 3] = styles[cell + 3]
+				pi += 4
+		var img := Image.new()
+		img.set_data(tex_w, tex_h, false, Image.FORMAT_RGBA8, data)
+		imgs.append(img)
+	return imgs
+
+
+## Fast lightgrid sample at a world-space position.
+## Aggregates the (up to 8) surrounding cells with trilinear weights, applies
+## current style weights, and returns the combined ambient color, directional
+## contribution, and main lighting direction. Designed for frequent
+## (per-frame or short-timer) queries with low overhead.
+## Returns: { "ambient": Color, "directional": Color, "direction": Vector3 }
+## Usage: var lg := scene.sample_lightgrid(player.global_position)
+func sample_lightgrid(world_pos: Vector3) -> Dictionary:
+	var result := {
+		"ambient": Color.BLACK,
+		"directional": Color.BLACK,
+		"direction": Vector3.UP,
+	}
+	if light_grid_raw_slots.is_empty() or light_grid_dims == Vector3i.ZERO:
+		return result
+	var norm := light_grid_normalize
+	if norm.x < 0.0001 or norm.y < 0.0001 or norm.z < 0.0001:
+		return result
+
+	# Texture axes: (Quake x flipped, Quake z, Quake y)
+	var tex_size := Vector3i(light_grid_dims.x, light_grid_dims.z, light_grid_dims.y)
+	var uv: Vector3 = (world_pos - light_grid_offset) / norm
+	uv = uv.clamp(Vector3.ZERO, Vector3.ONE)
+	var tex_coord: Vector3 = uv * Vector3(tex_size)
+	var base_f: Vector3 = tex_coord - Vector3(0.5, 0.5, 0.5)
+	var base: Vector3i = Vector3i(floori(base_f.x), floori(base_f.y), floori(base_f.z))
+	var frac: Vector3 = (base_f - Vector3(base)).clamp(Vector3.ZERO, Vector3.ONE)
+
+	var amb_sum := Color.BLACK
+	var dir_sum := Color.BLACK
+	var dir_vec_sum := Vector3.ZERO
+	var dir_weight_sum := 0.0
+	var max_tex := tex_size - Vector3i(1, 1, 1)
+
+	for dz in 2:
+		var wz: float = (1.0 - frac.z) if dz == 0 else frac.z
+		for dy in 2:
+			var wy: float = (1.0 - frac.y) if dy == 0 else frac.y
+			for dx in 2:
+				var wx: float = (1.0 - frac.x) if dx == 0 else frac.x
+				var w: float = wx * wy * wz
+				if w < 0.0001:
+					continue
+				var cell_tex: Vector3i = base + Vector3i(dx, dy, dz)
+				cell_tex = cell_tex.clamp(Vector3i.ZERO, max_tex)
+				# Reverse the texture remapping back to Quake cell indices
+				var qx: int = light_grid_dims.x - 1 - cell_tex.x
+				var qy: int = cell_tex.z
+				var qz: int = cell_tex.y
+				var raw_cell: int = (qz * light_grid_dims.y + qy) * light_grid_dims.x + qx
+				var byte_off: int = raw_cell * 8
+				var style_off: int = raw_cell * 4
+
+				var cell_amb := Color.BLACK
+				var cell_dir := Color.BLACK
+				var cell_dir_vec := Vector3.UP
+				var got_dir := false
+
+				var slot_count: int = mini(light_grid_raw_slots.size(), 4)
+				for k in slot_count:
+					var slot: PackedByteArray = light_grid_raw_slots[k]
+					if byte_off + 7 >= slot.size():
+						continue
+					var style_idx: int = 0
+					if style_off + k < light_grid_styles_raw.size():
+						style_idx = light_grid_styles_raw[style_off + k]
+					if style_idx == 255:
+						continue
+					var sw: Color = style_weight_rgb(style_idx)
+					if sw.r + sw.g + sw.b < 0.0001:
+						continue
+					var ar := slot[byte_off] / 255.0
+					var ag := slot[byte_off + 1] / 255.0
+					var ab := slot[byte_off + 2] / 255.0
+					var dr := slot[byte_off + 3] / 255.0
+					var dg := slot[byte_off + 4] / 255.0
+					var db := slot[byte_off + 5] / 255.0
+					cell_amb.r += ar * sw.r
+					cell_amb.g += ag * sw.g
+					cell_amb.b += ab * sw.b
+					cell_dir.r += dr * sw.r
+					cell_dir.g += dg * sw.g
+					cell_dir.b += db * sw.b
+					if not got_dir:
+						cell_dir_vec = _lightgrid_spherical_to_cartesian(slot[byte_off + 6], slot[byte_off + 7])
+						got_dir = true
+
+				amb_sum.r += cell_amb.r * w
+				amb_sum.g += cell_amb.g * w
+				amb_sum.b += cell_amb.b * w
+				dir_sum.r += cell_dir.r * w
+				dir_sum.g += cell_dir.g * w
+				dir_sum.b += cell_dir.b * w
+				var mag: float = cell_dir.r + cell_dir.g + cell_dir.b
+				if mag > 0.0001 and got_dir:
+					dir_vec_sum += cell_dir_vec * (mag * w)
+					dir_weight_sum += mag * w
+
+	result["ambient"] = amb_sum
+	result["directional"] = dir_sum
+	if dir_weight_sum > 0.0001:
+		result["direction"] = dir_vec_sum.normalized()
+	return result
+
+
+## Match the importer's lat/lng to Godot direction conversion.
+func _lightgrid_spherical_to_cartesian(latitude: int, longitude: int) -> Vector3:
+	var theta := deg_to_rad(float(longitude) * 360.0 / 255.0)
+	var phi := deg_to_rad(float(latitude) * 360.0 / 255.0)
+	var dir := Vector3(-cos(theta) * sin(phi), cos(phi), sin(theta) * sin(phi))
+	if dir.length_squared() < 0.0001:
+		return Vector3.UP
+	return dir.normalized()
 
 
 ## Raven surface sprite / weather control (JK2 / JA / SoF2).
