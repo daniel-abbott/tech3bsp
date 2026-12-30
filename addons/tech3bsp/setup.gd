@@ -79,6 +79,18 @@ var shader_globals := {
 			"type": "vec3",
 			"value": Vector3.ZERO
 		},
+		"tech3_sky_axis": {
+			"type": "vec3",
+			"value": Vector3(0.0, 1.0, 0.0)
+		},
+		"tech3_sky_rotate": {
+			"type": "float",
+			"value": 0.0
+		},
+		"tech3_sky_autorotate": {
+			"type": "float",
+			"value": 1.0
+		},
 	}
 
 

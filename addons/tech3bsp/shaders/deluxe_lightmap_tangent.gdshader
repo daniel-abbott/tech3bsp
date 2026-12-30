@@ -11,7 +11,6 @@ uniform sampler2D gloss_texture : hint_default_black, TEXTURE_FILTER, repeat_ena
 uniform sampler2D glow_texture : hint_default_black, TEXTURE_FILTER, repeat_enable;
 uniform samplerCube reflect_cube : source_color, filter_linear_mipmap;
 uniform sampler2D reflect_mask : hint_default_white, TEXTURE_FILTER, repeat_enable;
-uniform float tech3_deluxe = 0.0;
 uniform float tech3_has_normal = 0.0;
 uniform float tech3_has_height = 0.0;
 uniform float tech3_has_gloss = 0.0;

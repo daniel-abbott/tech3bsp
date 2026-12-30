@@ -6,7 +6,7 @@ render_mode blend_add, depth_draw_never, cull_disabled, unshaded, specular_disab
 #include "res://addons/tech3bsp/shaders/options.gdshaderinc"
 
 uniform sampler2D albedo_tex : source_color, filter_linear_mipmap, repeat_disable;
-uniform float alpha_test : hint_range(0.0, 1.0) = 0.75;
+//uniform float alpha_test : hint_range(0.0, 1.0) = 0.75;
 uniform int billboard_y = 0;
 uniform float fade_start = 0.0;
 uniform float fade_end = 0.0;

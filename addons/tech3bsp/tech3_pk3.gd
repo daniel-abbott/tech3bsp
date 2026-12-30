@@ -2,8 +2,9 @@
 class_name Tech3Pk3
 extends RefCounted
 # Runtime VFS for PK3 files (zip) from user://.
-# Last mount wins on the *same* logical path (and same-stem extension
-# fallback: .tga vs .jpg). Basename-only aliases do not cross folders:
+# Last mount wins on the *same* logical path. Image lookup searches one
+# name across packs (last mount wins) before trying another extension.
+# Basename-only aliases do not cross folders:
 # textures/foo/bar.tga must not replace
 # textures/baz/bar.tga from an earlier pack.
 # Xonotic and friends are the exception: a miss also tries dds/<stem>.dds.
@@ -187,7 +188,7 @@ func _rebuild_index() -> void:
 		# Keep the zip's own entry string. ZIPReader.read_file() is exact.
 		# Windows-packed PK3s often store backslashes.
 		var raw := String(inner)
-		var n := raw.replace("\\", "/")
+		var n := _zip_entry_name(raw)
 		if n.ends_with("/"):
 			continue
 		var lower := n.to_lower()
@@ -210,18 +211,35 @@ func _add_alias(family: String, key: String, raw: String) -> void:
 	if key == "" or not _alias.has(family):
 		return
 	var bucket: Dictionary = _alias[family]
-	if not bucket.has(key):
-		bucket[key] = raw
+	# Last duplicate name wins, matching the exact-path index.
+	bucket[key] = raw
+
+
+static func _zip_entry_name(raw: String) -> String:
+	var n := raw.replace("\\", "/").replace(":", "/")
+	while n.begins_with("/"):
+		n = n.substr(1)
+	return n
+
+
+static func _has_dotdot(path: String) -> bool:
+	for part in path.split("/"):
+		if part == "..":
+			return true
+	return false
 
 
 static func _norm(logical: String) -> String:
-	var s := logical.replace("\\", "/").strip_edges().to_lower()
-	while s.begins_with("/"):
-		s = s.substr(1)
+	var s := logical.replace("\\", "/").strip_edges()
 	if s.begins_with("res://"):
 		s = s.substr(6)
-	if s.begins_with("user://"):
+	elif s.begins_with("user://"):
 		s = s.substr(7)
+	s = s.replace(":", "/").to_lower()
+	while s.begins_with("/"):
+		s = s.substr(1)
+	if s == "" or _has_dotdot(s):
+		return ""
 	return s
 
 
@@ -341,7 +359,7 @@ func _read_entry(inner: String, hops: int) -> PackedByteArray:
 		push_error("tech3_pk3: refused Godot scene/script '%s' in %s" % [inner, path])
 		return PackedByteArray()
 	var data := _zip.read_file(inner)
-	var key := inner.replace("\\", "/").to_lower()
+	var key := _zip_entry_name(inner).to_lower()
 
 	if not _symlinks.has(key) and not _payload_is_link(key, data):
 		return data
@@ -352,11 +370,17 @@ func _read_entry(inner: String, hops: int) -> PackedByteArray:
 	if target == "":
 		push_warning("tech3_pk3: symlink '%s' in %s has an empty target" % [inner, path])
 		return PackedByteArray()
-	var linked := _inner_for(target)
-	if linked == "":
-		push_warning("tech3_pk3: symlink '%s' -> '%s' missing in %s" % [inner, target, path])
-		return PackedByteArray()
-	return _read_entry(linked, hops - 1)
+	# Resolve the target through the mounted stack (last mount wins).
+	for i in range(_stack.size() - 1, -1, -1):
+		var pack: Tech3Pk3 = _stack[i]
+		var linked := pack._inner_for(target)
+		if linked != "":
+			return pack._read_entry(linked, hops - 1)
+	var local := _inner_for(target)
+	if local != "":
+		return _read_entry(local, hops - 1)
+	push_warning("tech3_pk3: symlink '%s' -> '%s' missing in mounted packs" % [inner, target])
+	return PackedByteArray()
 
 
 # Special in-zip symlink handling (Xonotic / DP)
@@ -393,7 +417,7 @@ func _scan_symlinks(user_path: String) -> Dictionary:
 		var attr := cd.decode_u32(pos + 38)
 		var host := made_by >> 8
 		if host in [2, 3, 16] and ((attr >> 16) & 0xF000) == 0xA000 and pos + 46 + name_len <= cd.size():
-			var name := cd.slice(pos + 46, pos + 46 + name_len).get_string_from_utf8().replace("\\", "/").to_lower()
+			var name := _zip_entry_name(cd.slice(pos + 46, pos + 46 + name_len).get_string_from_utf8()).to_lower()
 			if name != "":
 				out[name] = true
 		pos += 46 + name_len + extra_len + comment_len
@@ -420,8 +444,8 @@ func _payload_is_link(key: String, data: PackedByteArray) -> bool:
 
 
 func _resolve_symlink(link_key: String, raw_target: String) -> String:
-	var target := raw_target.strip_edges().replace("\\", "/")
-	if target == "" or target.begins_with("/") or ":/" in target:
+	var target := raw_target.strip_edges().replace("\\", "/").replace(":", "/")
+	if target == "" or target.begins_with("/") or ":/" in raw_target:
 		return ""
 	var base := link_key.get_base_dir()
 	while target.begins_with("../"):
@@ -442,11 +466,12 @@ func list(prefix: String = "") -> PackedStringArray:
 	var pfx := _norm(prefix)
 	var out := PackedStringArray()
 	for inner in _files:
-		var n := String(inner).replace("\\", "/").to_lower()
+		var listed := _zip_entry_name(String(inner))
+		var n := listed.to_lower()
 		if _is_blocked_path(n):
 			continue
 		if pfx == "" or n.begins_with(pfx):
-			out.append(String(inner).replace("\\", "/"))
+			out.append(listed)
 	return out
 
 
@@ -456,14 +481,15 @@ func list_family(family: String, prefix: String = "") -> PackedStringArray:
 	var pfx := _norm(prefix)
 	var out := PackedStringArray()
 	for inner in _files:
-		var n := String(inner).replace("\\", "/").to_lower()
+		var listed := _zip_entry_name(String(inner))
+		var n := listed.to_lower()
 		if _is_blocked_path(n):
 			continue
 		if pfx != "" and not n.begins_with(pfx):
 			continue
 		if family != "" and not _ext_in_family(n, family):
 			continue
-		out.append(String(inner).replace("\\", "/"))
+		out.append(listed)
 	return out
 
 
@@ -520,20 +546,180 @@ static func list_all_maps(include_project: bool = false) -> PackedStringArray:
 	return out
 
 
+static func _image_stem(key: String) -> String:
+	var ext := key.get_extension()
+	if ext in IMAGE_EXTENSIONS or ext in IMAGE_STRIP_EXTS:
+		return key.get_basename()
+	return key
+
+
+static func _pack_image_inner(pack: Tech3Pk3, path: String, stem: String) -> String:
+	if path == "" or not pack._index.has(path):
+		return ""
+	var raw := String(pack._index[path])
+	if not pack._ext_in_family(raw, FAMILY_IMAGE):
+		return ""
+	if not pack._is_companion_image(stem) and pack._is_companion_image(raw):
+		return ""
+	return raw
+
+
+static func _locate_image_path(path: String, stem: String) -> Array:
+	for i in range(_stack.size() - 1, -1, -1):
+		var pack: Tech3Pk3 = _stack[i]
+		var inner := _pack_image_inner(pack, path, stem)
+		if inner != "":
+			return [pack, inner]
+	return []
+
+
+## Winning pack and raw zip name for an image lookup.
+## Exact names search every pack before any extension fallback.
+## Extensionless names try one extension across packs (last mount wins)
+## before the next extension in IMAGE_EXTENSIONS order.
+static func _locate_image(key: String) -> Array:
+	if key == "":
+		return []
+	var stem := _image_stem(key)
+	var ext := key.get_extension()
+	var requested := ext if ext in IMAGE_EXTENSIONS else ""
+	if requested != "":
+		var exact := _locate_image_path(key, stem)
+		if not exact.is_empty():
+			return exact
+		for e in IMAGE_EXTENSIONS:
+			if e == requested:
+				continue
+			var fallback := _locate_image_path("%s.%s" % [stem, e], stem)
+			if not fallback.is_empty():
+				return fallback
+	else:
+		for e in IMAGE_EXTENSIONS:
+			var hit := _locate_image_path("%s.%s" % [stem, e], stem)
+			if not hit.is_empty():
+				return hit
+	if not stem.begins_with("dds/"):
+		var dds := _locate_image_path("dds/%s.dds" % stem, stem)
+		if not dds.is_empty():
+			return dds
+	if key.get_base_dir() != "" or stem.get_base_dir() != "":
+		return []
+	for i in range(_stack.size() - 1, -1, -1):
+		var pack: Tech3Pk3 = _stack[i]
+		var aliased := pack._alias_get(FAMILY_IMAGE, key)
+		if aliased == "":
+			aliased = pack._alias_get(FAMILY_IMAGE, stem)
+		if aliased == "":
+			aliased = pack._alias_get(FAMILY_IMAGE, key.get_file())
+		if aliased == "":
+			aliased = pack._alias_get(FAMILY_IMAGE, stem.get_file())
+		if aliased != "" and (pack._is_companion_image(stem) or not pack._is_companion_image(aliased)):
+			return [pack, aliased]
+	return []
+
+
+static func _image_search_order(key: String) -> Array:
+	var out: Array = []
+	var seen: Dictionary = {}
+	var stem := _image_stem(key)
+	var ext := key.get_extension()
+	var requested := ext if ext in IMAGE_EXTENSIONS else ""
+	var paths: PackedStringArray = PackedStringArray()
+	if requested != "":
+		paths.append(key)
+		for e in IMAGE_EXTENSIONS:
+			if e != requested:
+				paths.append("%s.%s" % [stem, e])
+	else:
+		for e in IMAGE_EXTENSIONS:
+			paths.append("%s.%s" % [stem, e])
+	if not stem.begins_with("dds/"):
+		paths.append("dds/%s.dds" % stem)
+	for path in paths:
+		for i in range(_stack.size() - 1, -1, -1):
+			var pack: Tech3Pk3 = _stack[i]
+			var inner := _pack_image_inner(pack, path, stem)
+			if inner == "":
+				continue
+			var id := "%s|%s" % [pack.path, inner]
+			if seen.has(id):
+				continue
+			seen[id] = true
+			out.append([pack, inner])
+	if key.get_base_dir() == "" and stem.get_base_dir() == "":
+		for i in range(_stack.size() - 1, -1, -1):
+			var pack: Tech3Pk3 = _stack[i]
+			var aliased := pack._alias_get(FAMILY_IMAGE, key)
+			if aliased == "":
+				aliased = pack._alias_get(FAMILY_IMAGE, stem)
+			if aliased == "":
+				aliased = pack._alias_get(FAMILY_IMAGE, key.get_file())
+			if aliased == "":
+				aliased = pack._alias_get(FAMILY_IMAGE, stem.get_file())
+			if aliased == "":
+				continue
+			if not pack._is_companion_image(stem) and pack._is_companion_image(aliased):
+				continue
+			var id := "%s|%s" % [pack.path, aliased]
+			if seen.has(id):
+				continue
+			seen[id] = true
+			out.append([pack, aliased])
+	return out
+
+
+static func _try_decode_pack_image(pack: Tech3Pk3, inner: String, tried: Dictionary, quiet: bool) -> Texture2D:
+	var id := "%s|%s" % [pack.path, inner]
+	if tried.has(id):
+		return null
+	tried[id] = true
+	var data := pack.read_entry(inner)
+	if data.is_empty():
+		if not quiet:
+			push_warning("tech3_pk3: texture not loadable '%s' (empty entry) in %s" % [inner, pack.path])
+		return null
+	var tex := texture_from_bytes(data, inner)
+	if tex:
+		return tex
+	if not quiet:
+		push_warning("tech3_pk3: texture not loadable '%s' (%s) in %s" % [
+			inner, _image_reject_reason(data, inner), pack.path
+		])
+	return null
+
+
+static func _finish_resolved_texture(key: String, tex: Texture2D) -> Texture2D:
+	if key.get_basename().ends_with("_norm"):
+		var src := tex.get_image()
+		if src:
+			_store_norm_height(key, src)
+			var packed := _compress_norm(src)
+			if packed != null and packed.is_compressed():
+				tex = ImageTexture.create_from_image(packed)
+	_tex_cache[key] = tex
+	_has_cache[_found_key(FAMILY_IMAGE, key)] = true
+	return tex
+
+
 ## Read bytes from the highest-priority pack that has this logical path.
 ## Usage: Tech3Pk3.resolve_bytes("scripts/base.shader", Tech3Pk3.FAMILY_SHADER)
 static func resolve_bytes(logical: String, family: String = "") -> PackedByteArray:
 	var key := _norm(logical)
 	if key == "" or key.begins_with("$"):
 		return PackedByteArray()
+	if family == FAMILY_IMAGE:
+		var hit := _locate_image(key)
+		if hit.is_empty():
+			return PackedByteArray()
+		var image_pack: Tech3Pk3 = hit[0]
+		return image_pack.read_entry(String(hit[1]))
 	for i in range(_stack.size() - 1, -1, -1):
 		var pack: Tech3Pk3 = _stack[i]
 		var inner := pack.locate(key, family) if family != "" else pack._inner_for(key)
 		if inner == "":
 			continue
-		var data := pack.read_entry(inner)
-		if data.size() > 0:
-			return data
+		# Winning pack owns the path even when the read is empty or fails.
+		return pack.read_entry(inner)
 	return PackedByteArray()
 
 
@@ -543,6 +729,8 @@ static func resolve_has(logical: String, family: String = "") -> bool:
 	var key := _norm(logical)
 	if key == "" or key.begins_with("$"):
 		return false
+	if family == FAMILY_IMAGE:
+		return not _locate_image(key).is_empty()
 	for i in range(_stack.size() - 1, -1, -1):
 		var pack: Tech3Pk3 = _stack[i]
 		if family == "":
@@ -559,6 +747,11 @@ static func resolve_inner(logical: String, family: String = "") -> String:
 	var key := _norm(logical)
 	if key == "" or key.begins_with("$"):
 		return ""
+	if family == FAMILY_IMAGE:
+		var hit := _locate_image(key)
+		if hit.is_empty():
+			return ""
+		return String(hit[1])
 	for i in range(_stack.size() - 1, -1, -1):
 		var pack: Tech3Pk3 = _stack[i]
 		var inner := pack.locate(key, family) if family != "" else pack._inner_for(key)
@@ -818,6 +1011,7 @@ static func _found_key(family: String, key: String) -> String:
 
 static func _clear_lookup_caches() -> void:
 	_tex_cache.clear()
+	_height_cache.clear()
 	_snd_cache.clear()
 	_gdshader_cache.clear()
 	_has_cache.clear()
@@ -1036,36 +1230,30 @@ static func resolve_texture(logical: String, quiet: bool = false) -> Texture2D:
 		return null
 	if _tex_cache.has(key):
 		return _tex_cache[key]
-	for i in range(_stack.size() - 1, -1, -1):
-		var pack: Tech3Pk3 = _stack[i]
-		var inner := pack.locate(key, FAMILY_IMAGE)
-		if inner != "" and pack._is_companion_image(inner) and not pack._is_companion_image(key):
-			inner = ""
-		if inner == "":
-			var dds_key := "dds/%s.dds" % key.get_basename() if key.get_extension() != "" else "dds/%s.dds" % key
-			if pack._index.has(dds_key):
-				inner = dds_key
-		if inner == "":
-			continue
-		var data := pack.read_entry(inner)
-		if data.is_empty():
-			continue
-		var tex := texture_from_bytes(data, inner)
+	var stem := _image_stem(key)
+	var tried: Dictionary = {}
+	var order := _image_search_order(key)
+	for cand in order:
+		var pack: Tech3Pk3 = cand[0]
+		var inner := String(cand[1])
+		var tex := _try_decode_pack_image(pack, inner, tried, quiet)
 		if tex:
-			if key.get_basename().ends_with("_norm"):
-				var src := tex.get_image()
-				if src:
-					_store_norm_height(key, src)
-					var packed := _compress_norm(src)
-					if packed != null and packed.is_compressed():
-						tex = ImageTexture.create_from_image(packed)
-			_tex_cache[key] = tex
-			_has_cache[_found_key(FAMILY_IMAGE, key)] = true
-			return tex
-		push_warning("tech3_pk3: texture not loadable '%s' (%s) in %s" % [
-			inner, _image_reject_reason(data, inner), pack.path
-		])
-		_tex_cache[key] = null
+			return _finish_resolved_texture(key, tex)
+		# C3: a failed decode tries this pack's other extensions before older packs.
+		for e in IMAGE_EXTENSIONS:
+			var alt := _pack_image_inner(pack, "%s.%s" % [stem, e], stem)
+			if alt == "":
+				continue
+			tex = _try_decode_pack_image(pack, alt, tried, quiet)
+			if tex:
+				return _finish_resolved_texture(key, tex)
+		if not stem.begins_with("dds/"):
+			var dds_inner := _pack_image_inner(pack, "dds/%s.dds" % stem, stem)
+			if dds_inner != "":
+				tex = _try_decode_pack_image(pack, dds_inner, tried, quiet)
+				if tex:
+					return _finish_resolved_texture(key, tex)
+	_tex_cache[key] = null
 	_has_cache[_found_key(FAMILY_IMAGE, key)] = false
 	return null
 

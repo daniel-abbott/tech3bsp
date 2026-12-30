@@ -103,8 +103,7 @@ void fragment() {
 		}
 		int nplanes = int(t3_fs_nplanes[v]);
 		float span = tech3_fs_span(v * 16, nplanes, eye, dir, dist);
-		// Fog image is sqrt(distance/depthForOpaque). The /8 in tcScale
-		// made this thinner than Q3; *8 made it opaque at depth/8.
+		// Fog image is sqrt(distance/depthForOpaque)
 		float s = span / depth_for_opaque;
 		float a = sqrt(clamp(s, 0.0, 1.0));
 		if (a <= 0.0) {
