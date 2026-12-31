@@ -12,8 +12,9 @@ global uniform float tech3_time;
 #endif
 
 #ifdef TECH3_SKY_ROTATE
-// Worldspawn skyrotate / skyaxis / skyautorotate. BSPScene writes these.
-// Axis is already in Godot space. rotate 0 leaves dir unchanged.
+// Worldspawn skyrotate / skyaxis / skyautorotate, or a BSPScene runtime
+// override. BSPScene writes these. Axis is already in Godot space.
+// rotate 0 leaves dir unchanged.
 global uniform vec3 tech3_sky_axis;
 global uniform float tech3_sky_rotate;
 global uniform float tech3_sky_autorotate;

@@ -1345,15 +1345,16 @@ func _material_from_path(texture_id: int, lightmap_id: int, use_lm: bool = true)
 			break
 
 	var overwrite_saved := bool(options.get("overwrite_converted_shaders", false))
+	var from_saved := false
 	if actual_material_path != "" and not overwrite_saved:
 		var loaded = load(actual_material_path)
 		if loaded is Material:
-			if use_lm:
-				material = loaded.duplicate()
-				if not _mat_samples_lightmap(material):
-					material = null
-			else:
-				material = loaded
+			# Always duplicate so a later bind cannot mutate the shared saved file.
+			material = _clone_material_chain(loaded)
+			from_saved = material != null
+			if use_lm and not _mat_samples_lightmap(material):
+				material = null
+				from_saved = false
 	if material == null:
 		if bool(options.get("use_tech3_shaders", true)):
 			material = _material_from_tech3_shader(texture_id, lightmap_id if use_lm else -1)
@@ -1363,16 +1364,94 @@ func _material_from_path(texture_id: int, lightmap_id: int, use_lm: bool = true)
 	# for lightmaps to work we have to make some assumptions,
 	# the shader being used must have some uniform like "lightmap_texture"
 	# so it will have to be a custom shader, this won't work for StandardMaterial3D.
-	if material is ShaderMaterial and _mat_samples_lightmap(material):
-		if _external_lightmaps.is_empty() and _lightmap_atlas:
-			material.set_shader_parameter("lightmap_texture", _lightmap_atlas)
-		elif lightmap_id >= 0 and lightmap_id < _external_lightmaps.size():
-			material.set_shader_parameter("lightmap_texture", _external_lightmaps[lightmap_id])
+	_rebind_lightmap_chain(material, lightmap_id)
 	_bind_deluxe(material, lightmap_id)
+	if from_saved:
+		_rebind_saved_map_binds(material)
 	# BSP FOG hulls with cloud stages must draw after FogPass (120).
 	if material != null and _is_textured_fog_hull(texture_id):
 		_raise_fog_hull_priority(material)
 	return material
+
+
+func _clone_material_chain(mat: Material) -> Material:
+	if mat == null:
+		return null
+	var copy := mat.duplicate()
+	var src_cursor := mat
+	var dst_cursor := copy
+	while src_cursor != null and src_cursor.next_pass != null and dst_cursor != null:
+		var nxt := src_cursor.next_pass.duplicate()
+		dst_cursor.next_pass = nxt
+		src_cursor = src_cursor.next_pass
+		dst_cursor = nxt
+	return copy
+
+
+func _current_lightmap_texture(lightmap_id: int) -> Texture:
+	if not bool(options.get("import_lightmaps", true)):
+		return null
+	if _external_lightmaps.is_empty():
+		return _lightmap_atlas
+	if lightmap_id >= 0 and lightmap_id < _external_lightmaps.size():
+		return _external_lightmaps[lightmap_id]
+	return null
+
+
+func _rebind_lightmap_chain(material: Material, lightmap_id: int) -> void:
+	var tex := _current_lightmap_texture(lightmap_id)
+	var cursor := material
+	while cursor is ShaderMaterial:
+		var sm := cursor as ShaderMaterial
+		if _shader_has_uniform(sm, "lightmap_texture"):
+			# Null clears a leftover atlas when this import has no lightmap.
+			sm.set_shader_parameter("lightmap_texture", tex)
+		if sm.next_pass == null:
+			break
+		cursor = sm.next_pass
+
+
+func _rebind_saved_map_binds(material: Material) -> void:
+	if not (material is ShaderMaterial):
+		return
+	_ensure_shader_library()
+	if _shader_library == null:
+		return
+	var sm := material as ShaderMaterial
+	var stem := ""
+	if sm.has_meta("tech3_shader"):
+		stem = str(sm.get_meta("tech3_shader"))
+	if stem != "":
+		var def = _shader_library.get_shader(stem)
+		var cube: Texture = _shader_library._sky_cubemap(def) if def else null
+		var cursor: Material = sm
+		while cursor is ShaderMaterial:
+			var pass_mat := cursor as ShaderMaterial
+			if _shader_has_uniform(pass_mat, "sky_cubemap"):
+				pass_mat.set_shader_parameter("sky_cubemap", cube)
+			if pass_mat.next_pass == null:
+				break
+			cursor = pass_mat.next_pass
+	if _shader_library.fog_brush_count > 0:
+		_shader_library._bind_fog_brushes(sm)
+	else:
+		_clear_fog_chain(sm)
+
+
+func _clear_fog_chain(mat: ShaderMaterial) -> void:
+	var cursor: Material = mat
+	while cursor is ShaderMaterial:
+		var sm := cursor as ShaderMaterial
+		if _shader_has_uniform(sm, "t3_fog_count"):
+			sm.set_shader_parameter("t3_fog_info", null)
+			sm.set_shader_parameter("t3_fog_nplanes", null)
+			sm.set_shader_parameter("t3_fog_planes", null)
+			sm.set_shader_parameter("t3_fog_mins", null)
+			sm.set_shader_parameter("t3_fog_maxs", null)
+			sm.set_shader_parameter("t3_fog_count", 0)
+		if sm.next_pass == null:
+			break
+		cursor = sm.next_pass
 
 
 func _ensure_shader_library() -> void:
@@ -1398,11 +1477,19 @@ func _bind_deluxe(material: Material, lightmap_id: int, stem: String = "") -> vo
 	if not (material is ShaderMaterial):
 		return
 	var mat := material as ShaderMaterial
-	if _deluxe_active:
-		var dx := _deluxe_texture(lightmap_id)
+	var dx: Texture = _deluxe_texture(lightmap_id) if _deluxe_active else null
+	var cursor: Material = mat
+	while cursor is ShaderMaterial:
+		var sm := cursor as ShaderMaterial
 		if dx:
-			_set_uniform(mat, "deluxemap_texture", dx)
-			_set_uniform(mat, "tech3_deluxe", 1.0)
+			_set_uniform(sm, "deluxemap_texture", dx)
+			_set_uniform(sm, "tech3_deluxe", 1.0)
+		else:
+			_set_uniform(sm, "deluxemap_texture", null)
+			_set_uniform(sm, "tech3_deluxe", 0.0)
+		if sm.next_pass == null:
+			break
+		cursor = sm.next_pass
 	if stem == "":
 		if mat.has_meta("tech3_shader"):
 			var shader_name := str(mat.get_meta("tech3_shader"))
@@ -1584,14 +1671,14 @@ func _set_uniform(mat: ShaderMaterial, name: String, value) -> void:
 
 
 func _mat_samples_lightmap(mat: Material) -> bool:
-	if not (mat is ShaderMaterial):
-		return false
-	var sh: Shader = (mat as ShaderMaterial).shader
-	if sh == null:
-		return false
-	for u in sh.get_shader_uniform_list():
-		if String(u.get("name", "")) == "lightmap_texture":
+	var cursor := mat
+	while cursor is ShaderMaterial:
+		var sm := cursor as ShaderMaterial
+		if _shader_has_uniform(sm, "lightmap_texture"):
 			return true
+		if sm.next_pass == null:
+			break
+		cursor = sm.next_pass
 	return false
 
 

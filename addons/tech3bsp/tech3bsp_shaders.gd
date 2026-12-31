@@ -61,7 +61,7 @@ const DEPTH_LEQUAL := 0
 const DEPTH_EQUAL := 1
 const DEPTH_DISABLE := 2 # Raven depthfunc disable
 
-# polygonOffset decals: lift along the face normal, in Quake units.
+# polygonOffset: lift along the face normal, in Quake units.
 # Magnitude lerps with camera distance (view-space length)
 const POLYGON_OFFSET_NEAR := 0.01
 const POLYGON_OFFSET_FAR := 0.5
@@ -76,6 +76,21 @@ const SRC_VIDEO := 5 # videomap: clamped cinematic frame, not a still image
 
 # Resource paths written this import (so EditorImportPlugin can register them)
 static var generated_resource_paths: PackedStringArray = []
+# BSP / map binds. Saved converted materials omit these so the file can be
+# reused on another map. Stage maps and other shader-authored textures stay.
+const BSP_MATERIAL_BINDS: PackedStringArray = [
+	"lightmap_texture",
+	"deluxemap_texture",
+	"tech3_deluxe",
+	"sky_cubemap",
+	"t3_fog_info",
+	"t3_fog_nplanes",
+	"t3_fog_planes",
+	"t3_fog_mins",
+	"t3_fog_maxs",
+	"t3_fog_count",
+	"tech3_style_weights",
+]
 
 var shaders: Dictionary = {} # lowercase name -> ShaderDef
 var fog_shaders: Dictionary = {}
@@ -677,6 +692,42 @@ func _pass_has_uniform(mat: ShaderMaterial, name: String) -> bool:
 		if str(u.get("name", "")) == name:
 			return true
 	return false
+
+
+## Copy a material and its next_pass chain without sharing pass resources.
+## Usage: var saved := lib._clone_material_chain(mat)
+func _clone_material_chain(mat: Material) -> Material:
+	if mat == null:
+		return null
+	var copy := mat.duplicate()
+	var src_cursor := mat
+	var dst_cursor := copy
+	while src_cursor != null and src_cursor.next_pass != null and dst_cursor != null:
+		var nxt := src_cursor.next_pass.duplicate()
+		dst_cursor.next_pass = nxt
+		src_cursor = src_cursor.next_pass
+		dst_cursor = nxt
+	return copy
+
+
+## Drop lightmap, deluxe, fog, sky, and style-weight binds from every pass.
+## Usage: lib.strip_bsp_material_binds(saved_mat)
+func strip_bsp_material_binds(mat: Material) -> void:
+	var cursor := mat
+	while cursor is ShaderMaterial:
+		var sm := cursor as ShaderMaterial
+		for bind_name in BSP_MATERIAL_BINDS:
+			if not _pass_has_uniform(sm, bind_name):
+				continue
+			if bind_name == "t3_fog_count":
+				sm.set_shader_parameter(bind_name, 0)
+			elif bind_name == "tech3_deluxe":
+				sm.set_shader_parameter(bind_name, 0.0)
+			else:
+				sm.set_shader_parameter(bind_name, null)
+		if sm.next_pass == null:
+			break
+		cursor = sm.next_pass
 
 
 func set_fog_brushes(info: PackedVector4Array, nplanes: PackedFloat32Array, planes: PackedVector4Array, mins: PackedVector4Array, maxs: PackedVector4Array, count: int) -> void:
@@ -2246,14 +2297,11 @@ func _def_polygon_offset_decal(def: ShaderDef) -> bool:
 	return _def_color_stage_count(def) <= 1
 
 
-func _pass_polygon_offset_bias(def: ShaderDef, additive: bool, translucent: bool, depth_write: bool) -> bool:
-	# Decal / blend polygonOffset: view-space pull, no DEPTH write.
-	# Opaque first pass keeps a real depth write.
-	if not def.polygon_offset:
-		return false
-	if _def_polygon_offset_decal(def) or additive or translucent:
-		return true
-	return not depth_write
+func _pass_polygon_offset_bias(def: ShaderDef, _additive: bool, _translucent: bool, _depth_write: bool) -> bool:
+	# Q3 / JK2 / JA: polygonOffset is shader-wide. Opaque depth-writing
+	# passes still get the existing vertex lift. Depth write stays on
+	# for those passes; only a non-writing offset pass drops DEPTH.
+	return def.polygon_offset
 
 
 func _def_cutout_index(def: ShaderDef) -> int:
@@ -2594,7 +2642,7 @@ func _emit_pass_render_modes(def: ShaderDef, stage_indices: Array, p: Dictionary
 		modes.append("blend_mul")
 	else:
 		modes.append("blend_mix")
-	# polygonOffset is a bias. Explicit depthwrite / alphatest still writes.
+	# polygonOffset is a bias. Depth-writing / alphatest passes still write.
 	if _pass_polygon_offset_bias(def, p.additive, p.translucent, p.depth_write) and not p.cutout and not p.depth_write:
 		modes.append("depth_draw_never")
 	elif p.additive and not p.cutout and _def_has_any_cutout(def):
@@ -4919,7 +4967,12 @@ func _save_converted(def: ShaderDef, shader: Shader, mat: ShaderMaterial) -> voi
 	_ensure_dir(s_path.get_base_dir())
 	_ensure_dir(m_path.get_base_dir())
 	_save_resource_if_allowed(shader, s_path)
-	_save_resource_if_allowed(mat, m_path)
+	# Save a stripped duplicate so the live import material keeps this BSP's binds.
+	var to_save := mat
+	if mat != null:
+		to_save = _clone_material_chain(mat) as ShaderMaterial
+		strip_bsp_material_binds(to_save)
+	_save_resource_if_allowed(to_save, m_path)
 
 
 func _save_resource_if_allowed(res: Resource, path: String) -> void:

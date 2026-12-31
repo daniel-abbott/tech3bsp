@@ -35,6 +35,13 @@ func set_flare_texture(tex: Texture2D) -> void:
 		mat.set_shader_parameter("albedo_tex", tex)
 
 
+## Push the current raven_mode onto the shader. Called when the parent
+## BSPScene.raven_flares flag changes.
+## Usage: flare.apply_raven_mode()
+func apply_raven_mode() -> void:
+	_apply_local()
+
+
 func _apply_local() -> void:
 	if mat == null:
 		return
@@ -60,6 +67,10 @@ func _apply_scene() -> void:
 		enabled = bool(scene.get("flares_enabled"))
 		size = float(scene.get("flare_size"))
 		coeff = float(scene.get("flare_coeff"))
+		var scene_raven := bool(scene.get("raven_flares"))
+		if raven_mode != scene_raven:
+			raven_mode = scene_raven
+			_apply_local()
 		var scene_scale := float(scene.get("unit_scale"))
 		if scene_scale > 0.0 and not is_equal_approx(scene_scale, unit_scale):
 			unit_scale = scene_scale

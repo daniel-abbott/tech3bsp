@@ -46,6 +46,13 @@ const STYLE_OFF := "a"
 ## a static angle of sky_rotate degrees.
 @export var sky_autorotate := true
 
+# Runtime sky rotation. When false, apply_sky_rotation uses the worldspawn
+# sky_rotate / sky_axis / sky_autorotate values above.
+var _sky_runtime := false
+var _sky_runtime_rotate := 0.0
+var _sky_runtime_axis := Vector3(0.0, 1.0, 0.0)
+var _sky_runtime_autorotate := true
+
 ## Quake units per Godot unit. Matches the importer unit_scale.
 @export var unit_scale := 32.0
 ## Q3/Raven r_flares. When false, imported flares stay hidden.
@@ -54,9 +61,14 @@ const STYLE_OFF := "a"
 @export var flare_size := 40.0
 ## Q3 r_flareCoeff. Higher values keep flares brighter farther away.
 @export var flare_coeff := 150.0
-## True when the imported map uses world-radius flares (RBSP / Jedi Academy path).
-## IBSP 46 and IBSP 47 use screen-size flares. Drawing reads each flare's raven_mode.
-@export var raven_flares := false
+## True when flares use world-radius drawing (RBSP / Jedi Academy path).
+## IBSP 46 and IBSP 47 use screen-size flares. Import sets the initial value
+## from the BSP format. Toggle at runtime to switch every child flare at once.
+## The RBSP 3-unit lift is baked into flare positions at import and stays put.
+@export var raven_flares := false:
+	set(value):
+		raven_flares = value
+		_sync_child_flare_mode()
 
 ## Raw lightgrid data kept for fast CPU lookup and for building the
 ## Texture3Ds that feed the entity shaders. Each slot is a PackedByteArray
@@ -106,6 +118,7 @@ func _ready() -> void:
 
 	tech3_time = 0.0
 	apply_sky_rotation()
+	_sync_child_flare_mode()
 
 
 func _process(delta: float) -> void:
@@ -117,24 +130,87 @@ func _process(delta: float) -> void:
 	_upload_style_weights(false)
 
 
-## Bind worldspawn sky rotation to the sky shader globals.
+## Bind the active sky rotation to the sky shader globals.
+## Uses the runtime override after set_sky_rotation; otherwise the
+## worldspawn sky_rotate / sky_axis / sky_autorotate values.
 ## Usage: scene.apply_sky_rotation()
 func apply_sky_rotation() -> void:
 	_ensure_sky_globals()
-	var axis := sky_axis
-	if axis.length_squared() < 0.000001:
-		axis = Vector3.UP
-	else:
-		axis = axis.normalized()
-	RenderingServer.global_shader_parameter_set(&"tech3_sky_axis", axis)
-	RenderingServer.global_shader_parameter_set(&"tech3_sky_rotate", sky_rotate)
-	RenderingServer.global_shader_parameter_set(&"tech3_sky_autorotate", 1.0 if sky_autorotate else 0.0)
+	RenderingServer.global_shader_parameter_set(&"tech3_sky_axis", get_sky_axis())
+	RenderingServer.global_shader_parameter_set(&"tech3_sky_rotate", get_sky_rotate())
+	RenderingServer.global_shader_parameter_set(&"tech3_sky_autorotate", 1.0 if get_sky_autorotate() else 0.0)
 
 
 ## Current sky angle in degrees.
 ## Usage: var deg := scene.sky_rotation_degrees()
 func sky_rotation_degrees() -> float:
-	return Tech3BSPReader.sky_rotation_degrees(sky_rotate, sky_autorotate, tech3_time)
+	return Tech3BSPReader.sky_rotation_degrees(get_sky_rotate(), get_sky_autorotate(), tech3_time)
+
+
+## Set sky rotation at runtime. Independent of worldspawn skyrotate /
+## skyaxis / skyautorotate: those exported values stay as imported.
+## rotate is degrees per second when autorotate is true, or a static
+## angle in degrees when autorotate is false. axis is Godot space.
+## A zero-length axis uses Godot +Y, the converted Quake 0 0 1 default.
+## Applies immediately. Usage: scene.set_sky_rotation(12.0)
+## Usage: scene.set_sky_rotation(45.0, Vector3.UP, false)
+func set_sky_rotation(rotate: float, axis: Vector3 = Vector3.ZERO, autorotate: bool = true) -> void:
+	_sky_runtime = true
+	_sky_runtime_rotate = rotate
+	_sky_runtime_axis = _normalized_sky_axis(axis)
+	_sky_runtime_autorotate = autorotate
+	apply_sky_rotation()
+
+
+## Drop the runtime override and restore worldspawn sky rotation.
+## Usage: scene.clear_sky_rotation()
+func clear_sky_rotation() -> void:
+	_sky_runtime = false
+	apply_sky_rotation()
+
+
+## True after set_sky_rotation until clear_sky_rotation.
+## Usage: if scene.is_sky_rotation_overridden(): ...
+func is_sky_rotation_overridden() -> bool:
+	return _sky_runtime
+
+
+## Active skyrotate: runtime override if set, else the worldspawn value.
+## Degrees per second when autorotate is true; static degrees when false.
+## Usage: var speed := scene.get_sky_rotate()
+func get_sky_rotate() -> float:
+	return _sky_runtime_rotate if _sky_runtime else sky_rotate
+
+
+## Active skyaxis in Godot space. Zero-length values become Godot +Y.
+## Usage: var axis := scene.get_sky_axis()
+func get_sky_axis() -> Vector3:
+	return _normalized_sky_axis(_sky_runtime_axis if _sky_runtime else sky_axis)
+
+
+## Active skyautorotate. True advances rotate with tech3_time.
+## Usage: if scene.get_sky_autorotate(): ...
+func get_sky_autorotate() -> bool:
+	return _sky_runtime_autorotate if _sky_runtime else sky_autorotate
+
+
+## Push raven_flares onto every descendant flare so drawing matches the scene.
+func _sync_child_flare_mode() -> void:
+	var stack: Array[Node] = [self]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		if n != self and "raven_mode" in n:
+			n.set("raven_mode", raven_flares)
+			if n.has_method("apply_raven_mode"):
+				n.call("apply_raven_mode")
+		for c in n.get_children():
+			stack.append(c)
+
+
+func _normalized_sky_axis(axis: Vector3) -> Vector3:
+	if axis.length_squared() < 0.000001:
+		return Vector3.UP
+	return axis.normalized()
 
 
 func _ensure_sky_globals() -> void:
